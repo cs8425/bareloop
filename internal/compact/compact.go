@@ -371,37 +371,71 @@ type Plan struct {
 	// WireBudget is the byte cap the cut had to fit, 0 when the token cap decided it.
 	WireBudget int `json:"wireBudget,omitempty"`
 	// KeptWire is what the kept tail weighs, reported in every mode: it is the number a byte refusal was
-	// about, and the one column that shows whether a cut actually bought headroom.
+	// about, and the one column that shows whether a cut actually bought headroom. Select leaves it to the
+	// caller now — the caller holds both rulers, and a plan should not guess which units to report in.
 	KeptWire int `json:"keptWire,omitempty"`
+	// Unit names the currency Budget and KeptTokens are spoken in, because the ruler this round was planned
+	// with is what decides it and nothing else in this struct can: "tokens" or "bytes". Numbers read in the
+	// wrong unit are worse than no numbers.
+	Unit string `json:"unit,omitempty"`
 	// Replaced is the number of entries the summary replaces.
 	Replaced int
 	// Reason is empty when the plan is usable.
 	Reason Reason
+	// Detail says, for a refusal, which rule killed which candidate. It exists because "no legal boundary
+	// keeps enough context" leaves the reader with three knobs to lower and no way to know which one is
+	// actually the blocker — observed 2026-11-22 on a path whose newest entry alone was four times the
+	// whole keepBudget, where the refusal was really about the shape of one message. Empty when usable.
+	Detail string `json:"detail,omitempty"`
+}
+
+// firstWorthSummarising is the shallowest cut whose region reaches worth — the position that keeps the
+// most while still leaving something worth a summary call. It always lands: Select has already refused a
+// path whose total is below the minimum, so at worst the walk ends at len(path) and the answer is 0 kept.
+func firstWorthSummarising(tok Ruler, worth int) int {
+	for j := 0; j <= tok.Len(); j++ {
+		if tok.Region(j) >= worth {
+			return j
+		}
+	}
+	return tok.Len()
 }
 
 // Select runs the two-phase, boundary-first selection of §2.3.
 //
 // path is the EFFECTIVE path for planning (§3.2): the same entries the assembler would
 // send, i.e. [old summary(user), kept…] with the system head excluded (it is never
-// summarised and never part of the search). sizes holds real per-message tokens.
+// summarised and never part of the search). tok is this round's currency: whichever unit it prices in is
+// the unit the demand (Budget) and the hard bound (Wall) are spoken in, and Select never asks which one
+// it was handed — that decision belongs to the caller, which is the only place that knows whether the
+// wall was measured.
 //
-// The kept tail is max(budget, the newest MinKeptMessages): budget is how much the user wants to
-// leave room for and MinKeptMessages is how little they will accept, so when the two contradict
-// each other the tail is made of the floor (§2.1).
+// The kept tail is the newest entries worth at least max(budget, MinKeptMessages): both numbers are
+// demands and neither is a ceiling — keepBudget% asks in tokens, MinKeptMessages asks in messages — so
+// a candidate cut is rejected for keeping too little, never for keeping too much, and the search takes
+// the deepest legal cut that still honours the demand (§2.1). That is the whole point of asking in two
+// units: summarise as much as possible without ever abandoning the budget. The collapse the ceiling used
+// to allow is the loud one — a single newest message bigger than the budget answered "nothing fits, keep
+// nothing", and the model was shown a summary with no question in it. A tail of 0 is therefore legal
+// exactly when nothing was asked for: keepBudget 0 and minKeptMessages 0.
 //
 // Select is pure geometry: it does not know or care which trigger asked for the cut, so an
 // automatic and a manual compaction of the same path land on the same boundary (§1.1).
-func Select(path []*ir.Entry, sizes *asm.Sizes, nctx int, p Params) (*Plan, bool) {
-	if nctx <= 0 {
+func Select(path []*ir.Entry, tok Ruler, p Params) (*Plan, bool) {
+	if !tok.Known() {
+		// No line to plan against: for a token ruler that is an unknown window; for a byte ruler, neither a
+		// ceiling nor a byte demand. Either way there is no basis for a budget, so keep everything (§3.10).
 		return &Plan{Reason: ReasonNCTXUnknown}, false
 	}
-	budget := p.Budget(nctx) // the cap as the user set it: what the plan reports as Budget
-	suffix, _ := sizes.Suffix()
+	// The demand comes from the ruler rather than from Params: keepBudget% is what a token ruler asks for
+	// and WireBudgetBytes what a byte ruler asks for, and whoever handed the ruler over already decided
+	// which currency this round is graded in. Select never asks which unit it is holding.
+	budget := tok.Budget()
 	n := len(path)
 	if n == 0 {
 		return &Plan{Reason: ReasonTooSmall}, false
 	}
-	total := suffix[0]
+	total := tok.Entries()
 	// why this is checked before the search and not as one more floor inside it: this is the one refusal
 	// where minSummarizeTokens is certainly the blocker — the whole path is smaller than the minimum
 	// worth summarising, so no cut of any kind can pass it — and reporting "no legal boundary" instead
@@ -410,13 +444,12 @@ func Select(path []*ir.Entry, sizes *asm.Sizes, nctx int, p Params) (*Plan, bool
 		return &Plan{Reason: ReasonTooSmall}, false
 	}
 
-	// budget caps the kept tail while MinKeptMessages floors it, and the two can contradict each other:
-	// keepBudget 0 caps the tail at nothing while the floor says "keep N raw messages". The floor wins, and only
-	// outward — allowed is raised to the cost of the deepest legal cut that still leaves N entries, never lowered,
-	// because a floor can only ever demand more
-	// (§2.1). Every entry is at
-	// least one token, so suffix[] is strictly decreasing and the search below lands exactly on that
-	// cut: no shallower tail fits the raised cap and no deeper one survives the floor.
+	// budget and MinKeptMessages are both demands, and allowed is the number they agree on: keepBudget%
+	// asks in tokens and MinKeptMessages asks in messages, so when those messages cost more than the
+	// tokens, allowed is raised to their cost — outward only, because a demand can only ever ask for more
+	// (§2.1). Every entry is at least one token, so the ruler's Tail falls strictly as the cut goes deeper,
+	// and the search below lands exactly on the deepest cut that still meets the demand: no shallower cut
+	// is ever needed to honour it, and no deeper one survives it.
 	//
 	// why the plan still reports the unrevised budget: "KeptTokens > Budget" is the whole story of this
 	// paragraph, and it has to stay visible in the log and the inspector instead of being smoothed out.
@@ -424,13 +457,13 @@ func Select(path []*ir.Entry, sizes *asm.Sizes, nctx int, p Params) (*Plan, bool
 	if p.MinKeptMessages > 0 && p.MinKeptMessages < n {
 		// why not raised when MinKeptMessages >= n: keeping all of it means summarising nothing, and the
 		// floors below refuse that rather than committing a compaction that replaced zero messages.
-		if j := floorCut(path, p.MinKeptMessages); j >= 0 && suffix[j] > allowed {
-			allowed = suffix[j]
+		if j := floorCut(path, p.MinKeptMessages); j >= 0 && tok.Tail(j) > allowed {
+			allowed = tok.Tail(j)
 		}
 	}
 
 	floors := func(j int) bool {
-		if total-suffix[j] < p.MinSummarizeTokens {
+		if tok.Region(j) < p.MinSummarizeTokens {
 			return false // the region is not worth a summary call
 		}
 		if p.MinKeptMessages > 0 && len(path)-j < p.MinKeptMessages {
@@ -439,55 +472,57 @@ func Select(path []*ir.Entry, sizes *asm.Sizes, nctx int, p Params) (*Plan, bool
 		return true
 	}
 
-	// The byte bound, when there is one, is a floor on how deep the cut may be — and because both
-	// searches below take the first candidate that passes, it is enough to know the shallowest position
-	// whose kept tail is light enough and refuse anything before it. j == n is the end of the walk and
-	// weighs nothing, so the bound always has a legal answer and cannot on its own produce "no boundary":
-	// when a cut deep enough is refused it is a floor doing it, which is the refusal the reader can act on.
+	// One ruler, one currency: the demand (Budget) and the search's reach (Wall) are both spoken in the
+	// deciding ruler's unit. The post-body round's byte bound is parked with the body work — it is what
+	// clouded the token question for two rounds — so nothing here asks a byte question, and the tests that
+	// pinned one are skipped with that reason rather than left red. When bytes come back they come back as
+	// a maximum (a reach, in the same arithmetic as jcap), never as a second floor.
+	wall := tok.Wall()
+	tooHeavy := func(j int) bool { return wall > 0 && tok.Tail(j) > wall }
+	// The demand is then capped by what the path can actually hand over, under BOTH of its other rules at
+	// once: the region left behind has to stay worth a summary call, and the tail has to stay carriable
+	// through the wall. Both constraints push the cut the same way (deeper), so the largest tail satisfying
+	// both sits at the deeper of their two thresholds. Above that a demand is not a demand any more, it is a
+	// refusal of the whole exercise: keepBudget at 20% of a 128k window is 25.6k tokens, and a manual
+	// /compact on a short session would answer "no legal boundary" to someone who asked for the obvious
+	// thing, when the honest sentence is "this is all there is to keep".
 	//
-	// The wire prefixes are walked once, for both byte rules: WirePrefixes is indexed by position like the
-	// path, so a tail is the difference of two prefix sums, and the table is clamped to its own length
-	// because the planning path may be shorter than the payload it was sized from — past the end of the
-	// table a tail weighs nothing, which is also where the walk below stops by itself (a difference of 0
-	// never exceeds a bound), so no index here can run off the slice.
-	pre := sizes.WirePrefixes()
-	keep := n
-	if len(pre)-1 < keep {
-		keep = len(pre) - 1
-	}
-	tailWire := func(j int) int {
-		if j >= keep {
-			return 0
-		}
-		return pre[keep] - pre[j]
-	}
-
-	minWire := 0
-	if p.MaxWireBytes > 0 {
-		for minWire < n && tailWire(minWire) > p.MaxWireBytes {
-			minWire++
+	// The wall belongs in this arithmetic as a reach, not as a veto. The deeper the cut, the lighter the
+	// tail, so the wall and the search agree on direction and disagree only about where to stop: the wall
+	// decides how far a demand can reach, and above that reach the demand steps down to the deepest position
+	// the transport can carry. The single case a wall answers alone is a wall no tail at all can cross, and
+	// that sentence belongs to the guard, not to the search.
+	jcap := firstWorthSummarising(tok, p.MinSummarizeTokens)
+	if wall > 0 {
+		for j := 0; j <= n; j++ {
+			if !tooHeavy(j) {
+				if j > jcap {
+					jcap = j
+				}
+				break
+			}
 		}
 	}
-
-	// The cap swap: on a round a measured wall asked for, the kept tail is graded in bytes. Everything
-	// else about the search is untouched — same phases, same shallowest-legal preference, same floors.
-	byteCap := p.WireBudgetBytes > 0
-	allowedWire := p.WireBudgetBytes
-	if byteCap && p.MinKeptMessages > 0 && p.MinKeptMessages < n {
-		if j := floorCut(path, p.MinKeptMessages); j >= 0 && tailWire(j) > allowedWire {
-			allowedWire = tailWire(j) // the floor raises this cap outward too, never inward
-		}
+	// …and the cap has to be measured at a position the search may actually stand on. jcap's own legality
+	// was never checked, so a path whose first worth-summarising position is a tool result — the common
+	// shape: a user message, an assistant with a huge call, the tool result — capped the demand by a tail
+	// nobody is allowed to keep: the demand stepped down, the cut stayed illegal, and the round still
+	// answered "no legal boundary keeps enough context" (agentloop/64k/cjk, 2026-11-22: a 3-entry
+	// sub-path, demand 11,026, the only reachable position the last one).
+	// Advancing to the next reachable position is also what §2 ②' other half asks for: when keepBudget
+	// cannot be met, the round takes the NEAREST cut, and the nearest cut is the shallowest position that
+	// is legal, leaves a region worth a call and honours the message floor. Capping the demand there makes
+	// that position pass the search's own test, so the round commits instead of refusing.
+	for jcap < n && (!legalBoundary(path[jcap]) || !floors(jcap)) {
+		jcap++
 	}
-	overCap := func(j int) bool {
-		if byteCap {
-			return tailWire(j) > allowedWire
-		}
-		return suffix[j] > allowed
+	if allowed > tok.Tail(jcap) {
+		allowed = tok.Tail(jcap)
 	}
-	wireBudget := 0
-	if byteCap {
-		wireBudget = allowedWire
-	}
+	// tooThin is the rejection: a candidate is refused for keeping less than the demand. j == n weighs
+	// nothing, so an empty tail survives only when nothing was asked for (keepBudget 0 with no message
+	// floor), which is the one case the spec calls "head + summary only".
+	tooThin := func(j int) bool { return tok.Tail(j) < allowed }
 	userTurnsOK := func(j int) bool {
 		if p.MinKeptUserTurns <= 0 {
 			return true
@@ -501,16 +536,40 @@ func Select(path []*ir.Entry, sizes *asm.Sizes, nctx int, p Params) (*Plan, bool
 		return count >= p.MinKeptUserTurns
 	}
 
-	// phase 1 — cut on a user-message span boundary (preferred: the summary covers whole turns)
-	for j := 0; j < n; j++ {
+	// Nothing demands a tail, so the cut that summarises everything wins before any boundary preference.
+	// Under the ceiling reading this needed no special case — every non-empty tail was over a cap of 0 and
+	// fell out of the search — but a floor is satisfied by everything, so j == n has to be chosen, not
+	// merely tolerated. minKeptMessages is checked here rather than by allowed, because a floor of N >= n
+	// leaves allowed at 0 while still refusing to keep nothing (§2.1: that case answers NoBoundary).
+	if allowed == 0 && p.MinKeptMessages == 0 {
+		return &Plan{
+			Cut: n, Split: true, Empty: true,
+			SummarizeTokens: tok.Region(n), KeptTokens: 0,
+			KeptUserTurns: 0, Budget: budget, Unit: tok.Unit(), Replaced: n,
+			WireBudget: p.WireBudgetBytes,
+		}, true
+	}
+
+	// phase 1 — cut on a user-message span boundary (preferred: the summary covers whole turns). Walked
+	// from the deep end: the budget is a floor, so the first candidate that meets it is also the cut that
+	// summarises the most, which is what a compaction is for.
+	//
+	// It exists to honour minKeptUserTurns, so at 0 it must not run at all: an operator who set that knob to
+	// 0 is saying "geometry decides, not turn shape". Leaving this loop in force anyway was how a tool-loop
+	// session pinned its cut to the only user entry on the path — the previous summary — and then re-folded
+	// that summary every round (ds4-role, 2026-11-23: 540 entries, replaced=1, before=210732 after~208560,
+	// and a 94.5 MiB body wall that none of it relieved, with keepBudget at 1% and 3% behaving alike because
+	// no budget was deciding anything). The shipped default is 4, so ordinary conversations keep the
+	// preference; 0 now means what it says.
+	for j := n - 1; j >= 0 && p.MinKeptUserTurns > 0; j-- {
 		if roleOf(path[j]) != "user" {
 			continue
 		}
-		if overCap(j) {
+		if tooThin(j) {
 			continue
 		}
-		if j < minWire {
-			continue // the wall cannot hold a tail this heavy
+		if tooHeavy(j) {
+			continue // this ruler's hard bound: the tail is heavier than it can be carried
 		}
 		if !floors(j) || !userTurnsOK(j) {
 			continue
@@ -518,9 +577,10 @@ func Select(path []*ir.Entry, sizes *asm.Sizes, nctx int, p Params) (*Plan, bool
 		id := path[j].ID
 		return &Plan{
 			Cut: j, BoundaryID: &id,
-			SummarizeTokens: total - suffix[j], KeptTokens: suffix[j],
+			SummarizeTokens: tok.Region(j), KeptTokens: tok.Tail(j),
 			KeptUserTurns: countUsers(path[j:]),
-			Budget:        budget, WireBudget: wireBudget, KeptWire: tailWire(j), Replaced: j,
+			Budget:        budget, Unit: tok.Unit(), Replaced: j,
+			WireBudget: p.WireBudgetBytes,
 		}, true
 	}
 
@@ -530,24 +590,25 @@ func Select(path []*ir.Entry, sizes *asm.Sizes, nctx int, p Params) (*Plan, bool
 	// nothing (compact everything).
 	// why j == n is written before roleOf(path[j]) in the Split expression: that index is one past the
 	// end of the path on purpose, and Go's || short-circuits.
-	for j := 0; j <= n; j++ {
+	for j := n; j >= 0; j-- {
 		if j < n && !legalBoundary(path[j]) {
 			continue
 		}
-		if overCap(j) {
+		if tooThin(j) {
 			continue
 		}
-		if j < minWire {
-			continue // the wall cannot hold a tail this heavy
+		if tooHeavy(j) {
+			continue // this ruler's hard bound: the tail is heavier than it can be carried
 		}
 		if !floors(j) {
 			continue
 		}
 		pl := &Plan{
 			Cut: j, Split: j == n || roleOf(path[j]) != "user", Empty: j == n,
-			SummarizeTokens: total - suffix[j], KeptTokens: suffix[j],
+			SummarizeTokens: tok.Region(j), KeptTokens: tok.Tail(j),
 			KeptUserTurns: countUsers(path[j:]),
-			Budget:        budget, WireBudget: wireBudget, KeptWire: tailWire(j), Replaced: j,
+			Budget:        budget, Unit: tok.Unit(), Replaced: j,
+			WireBudget: p.WireBudgetBytes,
 		}
 		if j < n {
 			// why minKeptUserTurns is not checked again here: the floor is a rule about turn boundaries
@@ -559,7 +620,51 @@ func Select(path []*ir.Entry, sizes *asm.Sizes, nctx int, p Params) (*Plan, bool
 		}
 		return pl, true
 	}
-	return &Plan{Reason: ReasonNoBoundary}, false
+	// Nothing passed, and the walk that proved it is already over: "no legal boundary keeps enough context"
+	// on its own leaves the reader to reconstruct which rule refused what, from numbers the log does not
+	// carry. So walk the path once more and classify every candidate by the first rule that turned it down.
+	// Only on this road — a successful selection pays nothing for the explanation.
+	var thin, orphan, tiny, short, wallled, other int
+	want := allowed
+	for j := 0; j <= n; j++ {
+		switch {
+		case tooThin(j):
+			thin++
+		case j < n && !legalBoundary(path[j]):
+			orphan++
+		case tok.Region(j) < p.MinSummarizeTokens:
+			tiny++
+		case p.MinKeptMessages > 0 && n-j < p.MinKeptMessages:
+			short++
+		case p.MaxWireBytes > 0 && tooHeavy(j):
+			wallled++
+		default:
+			// Everything this walk applies is satisfied, yet a phase still did not choose it: the only
+			// rules phase 1 adds are the user-message edge and its kept-turn count, so this count is the
+			// honest remainder rather than a bug.
+			other++
+		}
+	}
+	var parts []string
+	// add prepends the count itself: the sentence is always "N did X", and passing N through the format's
+	// leading %d instead (as this did first) silently shifts every argument by one — which go vet catches
+	// only for the calls that have no arguments at all.
+	add := func(count int, format string, args ...any) {
+		if count > 0 {
+			parts = append(parts, fmt.Sprintf("%d "+format, append([]any{count}, args...)...))
+		}
+	}
+	add(thin, "kept less than keepBudget's %d %s", want, tok.Unit())
+	add(orphan, "opened the tail on an orphaned tool result")
+	add(tiny, "left a region under minSummarizeTokens (%d)", p.MinSummarizeTokens)
+	add(short, "kept fewer than minKeptMessages (%d)", p.MinKeptMessages)
+	add(wallled, "were heavier than the byte wall")
+	add(other, "passed every rule and were still not chosen")
+	return &Plan{
+		Reason: ReasonNoBoundary,
+		Detail: fmt.Sprintf("no cut works: %s. the newest entry alone costs %d %s against that demand",
+			strings.Join(parts, ", "), tok.Tail(n-1), tok.Unit()),
+	}, false
 }
 
 // Tipping returns the PLANNING PATH of one replay round and the size table to plan it with: the
@@ -573,24 +678,26 @@ func Select(path []*ir.Entry, sizes *asm.Sizes, nctx int, p Params) (*Plan, bool
 // bytes the round never asks about, so a round is planned, summarised and judged exactly like a
 // normal compaction of the prefix it was given — same floors, same boundary rules, same Select.
 //
-// The estimate is sizes', which is the estimate the loop's own accounting runs on: a prefix that
+// The estimate is the ruler's, which is the estimate the loop's own accounting runs on: a prefix that
 // does not tip on it is a path the trigger would not have fired on, and the caller plans it whole.
-func Tipping(path []*ir.Entry, sizes *asm.Sizes, level int) ([]*ir.Entry, *asm.Sizes) {
-	if sizes == nil || level <= 0 || len(path) == 0 {
-		return path, sizes
+//
+// The ruler must be built from this same path: the walk runs over the ruler's positions and the cut is
+// taken at that index in path. The old walk skipped a nil entry and still cut at its index in path, and
+// so does this one — they disagree only about a path containing nils, which is already outside what the
+// assembler can send.
+func Tipping(path []*ir.Entry, tok Ruler, level int) ([]*ir.Entry, Ruler) {
+	if tok == nil || level <= 0 || len(path) == 0 {
+		return path, tok
 	}
-	n := sizes.Head()
-	for i, e := range path {
-		if e == nil {
-			continue
-		}
-		n += sizes.Tokens(e.ID)
+	n := tok.Fixed()
+	for i := 0; i < tok.Len() && i < len(path); i++ {
+		n += tok.At(i)
 		if n > level {
 			v := path[:i+1]
-			return v, sizes.View(v)
+			return v, tok.View(v)
 		}
 	}
-	return path, sizes
+	return path, tok
 }
 
 // floorCut is the deepest cut index that still leaves keep entries at a legal boundary, or -1 when

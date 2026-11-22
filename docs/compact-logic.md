@@ -8,7 +8,7 @@ Three knobs used throughout, all percentages of the context window `n_ctx`:
 ```
    0%                                                    100% n_ctx
    ├───────────────┬──────────────────────┬───────────────▲──┤
-   0%          budget%               threshold%          98% (in-loop hard line)
+   0%          budget%               threshold%          100% (the provider's line)
    default 20%     default 70%
    kept tail       trigger line / summary cap share
 ```
@@ -55,8 +55,14 @@ It is not a header field, not a side table. "Effective path" is the only magic:
  fired by the REAL prompt tokens of the last model answer, never by an estimate;
  if no real number exists yet, automatic triggers do not fire at all.
 
- T1 end-of-run      usage > line after a run completes                  (the normal one)
- T2 in-loop         before sending, planned size > 98% × n_ctx          (last-minute)
+ T1 end-of-run      usage > line after a run completes                  (the normal one, and it fires
+                                                                        BEFORE any new message is read:
+                                                                        at that moment nothing is
+                                                                        appended, so the number is
+                                                                        purely the provider's own)
+ T2 in-loop         before the next send, reported usage plus the tool result appended since > line
+                        (that appended term is the only unmeasured payload we knowingly still have to
+                        send; an estimate weighs it, but an estimate never refuses a send)
  T3 manual          operator button. Bypasses "the line was not crossed"
                     and "no real number yet"; NEVER bypasses:
                     ✗ mid-generation        ✗ an unanswered tool call at the tail
@@ -75,13 +81,43 @@ Constraints, checked in this order:
  ① legalBoundary: the first KEPT entry may be user or assistant — NEVER a tool result.
     (a tool result whose call was summarized is orphaned; if a floor would land inside a
      span, round OUTWARD to the nearest legal entry — paying tokens beats breaking protocol)
- ② kept tail      ≤ keepBudget% × n_ctx, unless a floor below lifts the allowance
+ ② kept tail      ≥ keepBudget% × n_ctx — a demand, not a ceiling. The search takes the
+    deepest legal cut that still reaches it, so the tail rounds OUTWARD past the budget
+    instead of collapsing below it. (It used to read ≤, and the collapse that left the
+    model a summary with no question in it was the cap answering "nothing fits, keep
+    nothing" — a 20% budget of a 24k window is smaller than one normal tool result.)
+    WHEN ">=": a round that plans against the WHOLE path. The tail it keeps is all there
+      will be, so falling short of the budget is a loss: round outward, never below.
+    WHEN "~=": a round that plans against a TRUNCATED (virtual) path — replay, and any
+      round whose path tips past the line before it ends. That sub-path IS this round's
+      full path, so keepBudget is priced against the sub-path and not against the window:
+      20% of the ~17k the round is holding, not 20% of a 24,576-token window. Same rule,
+      smaller base, and never zero. (What used to live here subtracted the inherited entries
+      from the demand, which could drive it to 0 — and a zero demand lets the round keep
+      nothing of its own path, so the newest, still-unanswered user message went into the
+      summary and the session answered everything except the thing it was asked. Keeping
+      four times the budget, 20,099 against a 4,915 demand, was the same confusion seen
+      from the other end.)
+ ②b reach         allowed is the demand raised by ④, capped by what the path can actually
+    hand over: not less than the deepest tail that still leaves ③'s region worth a call,
+    and (when a byte wall is in force) not heavier than the wall can carry. A wall and a
+    demand push the cut the same way — deeper is lighter — so a wall is a reach, never a
+    veto. A demand nobody can satisfy without wrecking ③ is not a demand either: it is a
+    refusal of the whole exercise, and a manual /compact on a short path must answer, not
+    shrug. A tail of 0 is the answer only when nothing was demanded: keepBudget 0 AND
+    minKeptMessages 0.
  ③ summarized    ≥ minSummarizeTokens (default 2000) — tiny regions are not worth a call
  ④ floors         kept ≥ minKeptMessages; phase-1 cuts additionally keep
     ≥ minKeptUserTurns user messages. Floors only ever RAISE the allowance (kept may
-    exceed budget; "the floor wins over the cap", and the log says so).
- ⑤ search         phase 1: prefer boundaries at user-message edges (whole turns kept)
+    exceed the ② budget, and the log says which floor asked for more).
+ ⑤ search         phase 1: prefer boundaries at user-message edges (whole turns kept), walked from the
+                   DEEP end — the budget is a floor, so the first candidate that meets it is
+                   also the cut that summarises the most
                   phase 2: any legalBoundary, including mid-turn (split) and end-of-path
+
+ (The post-body round is parked: bytes no longer decide the cut, so ②b's wall clause is
+ inert until that work returns — where it comes back as a maximum in the same arithmetic,
+ never as a second floor.)
 ```
 
 **Diagram (a) full-turn cut — the normal case**

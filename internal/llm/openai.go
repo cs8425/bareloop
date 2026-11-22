@@ -456,17 +456,35 @@ func humanBytes(n int) string {
 	}
 }
 
+// drain reads an error response's body and says what it actually found. "(empty body)" used to cover two
+// different failures with opposite answers — a server that answered 400 and said nothing, and a connection
+// that gave up after the headers so the explanation never arrived (the status is already in hand either
+// way, which is precisely why the silence looked like a deliberate reply). The response's own facts tell
+// them apart: a declared length of 0 is silence, while a declared length we did not receive, or a read
+// error, is a pipe that closed early. Content-Encoding is printed too, because a body that arrives
+// compressed but is read as bytes never parses as prose.
 func drain(resp *http.Response) string {
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 	s := strings.TrimSpace(string(raw))
-	if s == "" {
-		return "(empty body)"
+	if s != "" {
+		if len(s) > 800 {
+			return s[:800] + "…"
+		}
+		return s
 	}
-	if len(s) > 800 {
-		return s[:800] + "…"
+	declared := "not declared (chunked)"
+	if resp.ContentLength >= 0 {
+		declared = fmt.Sprintf("%d bytes", resp.ContentLength)
 	}
-	return s
+	encoding := resp.Header.Get("Content-Encoding")
+	if encoding == "" {
+		encoding = "none"
+	}
+	if err != nil && err != io.EOF {
+		return fmt.Sprintf("(no body: %d read, %s declared, encoding %s: %v)", len(raw), declared, encoding, err)
+	}
+	return fmt.Sprintf("(empty body: %d read, %s declared, encoding %s)", len(raw), declared, encoding)
 }
 
 // ---- response shapes ----

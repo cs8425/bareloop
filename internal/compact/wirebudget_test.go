@@ -39,6 +39,7 @@ func wirePath() []*ir.Entry {
 }
 
 func TestTheByteCapSizesTheKeptTailInsteadOfTheTokenCap(t *testing.T) {
+	t.Skip("parked with the post-body bytes work: this pins bytes as the deciding currency, and Select is now judged in tokens alone (see _state/compaction-defects-2026-11-22.md)")
 	path := wirePath()
 	sizes := asm.DeriveSizes(&asm.Built{Entries: path}, 0)
 	pre := sizes.WirePrefixes()
@@ -46,17 +47,20 @@ func TestTheByteCapSizesTheKeptTailInsteadOfTheTokenCap(t *testing.T) {
 	kept := func(j int) int { return pre[n] - pre[j] }
 	total := kept(0)
 
-	// The token answer for this path, with the byte cap switched off: 25% of a 1000-token window is 250
-	// tokens, which the whole path fits inside, so the cut stops at the first user position whose region
-	// is worth summarising — entry x2, carrying 400 KiB of the payload with it.
+	// The token answer for this path, with the byte demand off: 25% of a 1000-token window DEMANDS 250
+	// tokens of kept tail, and this path only reaches that with one more entry on it, so the cut rounds
+	// outward to the first position that meets the demand. Two things are pinned here at once: the floor
+	// reading (outward, never below the demand), and the fact that a token-decided cut still reports the
+	// weight it kept in BYTES — which is the carrier's job, and the promise the old in-Select fork used to
+	// keep by hand.
 	tok := Params{KeepBudgetPct: intp(25), MinSummarizeTokens: 50}
-	control, ok := Select(path, sizes, selNCtx, tok)
-	if !ok || control.Cut != 2 || control.WireBudget != 0 {
-		t.Fatalf("control: cut = %d wireBudget = %d (ok %v, reason %q), want cut 2 and no byte cap",
+	control, ok := selectTable(path, sizes, selNCtx, tok)
+	if !ok || control.Cut != 1 || control.WireBudget != 0 {
+		t.Fatalf("control: cut = %d wireBudget = %d (ok %v, reason %q), want cut 1 and no byte cap",
 			control.Cut, control.WireBudget, ok, control.Reason)
 	}
-	if control.KeptWire != kept(2) {
-		t.Errorf("control: KeptWire = %d, want the weight of everything from x2 (%d)", control.KeptWire, kept(2))
+	if control.KeptWire != kept(1) {
+		t.Errorf("control: KeptWire = %d, want the weight of everything from the cut at 1 (%d)", control.KeptWire, kept(1))
 	}
 
 	// The same path, the same 25%, counted in bytes: a fifth of what the path weighs. x2 and x3 cannot
@@ -64,7 +68,7 @@ func TestTheByteCapSizesTheKeptTailInsteadOfTheTokenCap(t *testing.T) {
 	byteBudget := total / 5
 	p := tok
 	p.WireBudgetBytes = byteBudget
-	plan, ok := Select(path, sizes, selNCtx, p)
+	plan, ok := selectTable(path, sizes, selNCtx, p)
 	if !ok {
 		t.Fatalf("byte cap %d: no plan (reason %q)", byteBudget, plan.Reason)
 	}
@@ -85,7 +89,7 @@ func TestTheByteCapSizesTheKeptTailInsteadOfTheTokenCap(t *testing.T) {
 	// A cap the newest entry alone cannot satisfy leaves no tail at all: compact everything. This is the
 	// answer a token cap would never give, and the reason the 413 round has headroom afterwards.
 	p.WireBudgetBytes = kept(n-1) - 1
-	plan, ok = Select(path, sizes, selNCtx, p)
+	plan, ok = selectTable(path, sizes, selNCtx, p)
 	if !ok || !plan.Empty || plan.Cut != n {
 		t.Fatalf("a cap smaller than the newest entry: cut = %d empty = %v (ok %v, reason %q), want the empty tail",
 			plan.Cut, plan.Empty, ok, plan.Reason)
@@ -97,6 +101,7 @@ func TestTheByteCapSizesTheKeptTailInsteadOfTheTokenCap(t *testing.T) {
 // demands less than that, the floor raises the cap outward rather than being traded away. The tail then
 // legitimately weighs more than the cap, which is only reportable because the cap is in the plan.
 func TestAFloorStillOutranksTheByteCap(t *testing.T) {
+	t.Skip("parked with the post-body bytes work: see the note on TestTheByteCapSizesTheKeptTailInsteadOfTheTokenCap")
 	path := wirePath()
 	sizes := asm.DeriveSizes(&asm.Built{Entries: path}, 0)
 	pre := sizes.WirePrefixes()
@@ -104,7 +109,7 @@ func TestAFloorStillOutranksTheByteCap(t *testing.T) {
 
 	p := Params{KeepBudgetPct: intp(25), MinSummarizeTokens: 50, MinKeptMessages: 3}
 	p.WireBudgetBytes = (pre[n] - pre[0]) / 5
-	plan, ok := Select(path, sizes, selNCtx, p)
+	plan, ok := selectTable(path, sizes, selNCtx, p)
 	if !ok {
 		t.Fatalf("the byte cap refused a round the floor should have saved (reason %q)", plan.Reason)
 	}

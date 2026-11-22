@@ -456,18 +456,11 @@ func (s *Session) turns(ctx context.Context) (bool, error) {
 		s.markSent()
 		s.emitPending()
 
-		shrunk, err := s.guardFit(ctx, sizes)
-		if err != nil {
-			return false, err
-		}
-		if !shrunk {
-			// The other wall gets the same contract, and only the second look: guardFit has just asked for
-			// a compaction of its own if it moved the path, and one turn should not spend two forced
-			// summaries before it even sends (maxbytes.go).
-			shrunk = s.guardBody(ctx, sizes)
-		}
-		if shrunk {
-			// The fit check had to compact, so this turn's payload describes a path that no longer exists:
+		// The only pre-send check left is the one that measures something the provider actually prices: the
+		// request body. guardFit used to sit here and refuse a send on an estimate, and estimates no longer
+		// hold veto power.
+		if s.guardBody(ctx, sizes) {
+			// The byte wall had to compact, so this turn's payload describes a path that no longer exists:
 			// it was measured before the boundary, and sending it anyway would send exactly the request the
 			// check refused while reporting a smaller path as "the last thing sent". Assembling again from
 			// storage is the only honest answer, and it is the same three lines the in-loop trigger below
@@ -495,14 +488,7 @@ func (s *Session) turns(ctx context.Context) (bool, error) {
 				}
 				s.markSent()
 				s.emitPending()
-				shrunk, err := s.guardFit(ctx, sizes)
-				if err != nil {
-					return false, err
-				}
-				if !shrunk {
-					shrunk = s.guardBody(ctx, sizes) // the byte wall, same contract as the window's
-				}
-				if shrunk {
+				if s.guardBody(ctx, sizes) { // the byte wall: the only pre-send measurement left
 					// Again: the check shrank the path after this payload was assembled.
 					built, sizes, tools, err = s.build()
 					if err != nil {
@@ -569,6 +555,13 @@ func (s *Session) turns(ctx context.Context) (bool, error) {
 		// way to make the payload fit again, while leaving it alone would brick the session, since
 		// every later turn would send the same oversized payload and be refused the same way.
 		if entry.Label == "llm error" && isContextOverflow(entry.Content) {
+			// This refusal is on the path now, and it is the newest assistant on the spine. Both walks that
+			// date the spine — usageNow's pricing term and the owed-a-send count — would stop at it and
+			// conclude that everything above it has been answered. Nothing has: this reply describes a request
+			// the model never read. Naming it is what lets the rescue round keep the question it is rescuing.
+			s.mu.Lock()
+			s.llmErrorEntry = committed.ID
+			s.mu.Unlock()
 			s.probeNCTX("the provider refused the request as too large")
 			window := s.nctxLocked()
 			res := s.compactHere(ctx, compact.TriggerInLoop, true)
@@ -594,6 +587,9 @@ func (s *Session) turns(ctx context.Context) (bool, error) {
 		// the conversation is bigger than the wall — which is precisely the case that used to brick a
 		// session: the turn could not be sent, and neither could the request that would have shrunk it.
 		if entry.Label == "llm error" && isBodyTooLarge(entry.Content) {
+			s.mu.Lock()
+			s.llmErrorEntry = committed.ID // same reason as the token branch above: this reply answered nothing
+			s.mu.Unlock()
 			ceil := s.bodyCeiling()
 			sent := s.lastRefusedBody()
 			sentText := "unknown"
@@ -1069,6 +1065,7 @@ stream:
 	if usage != nil && usage.HasPrompt {
 		s.mu.Lock()
 		s.ctxUsed, s.ctxKnown = usage.ContextUsed(), true
+		s.llmErrorEntry = "" // an answer with usage dates the spine again: the debt below it is priced
 		s.mu.Unlock()
 		s.logf("turn %d: contextUsed=%d (prompt=%d cache=%d completion=%d)",
 			turn, usage.ContextUsed(), usage.PromptTokens, usage.CacheTokens, usage.CompletionTokens)
@@ -1338,63 +1335,31 @@ func (s *Session) lastSentPayload() ([]asm.Message, []string, []llm.Tool) {
 	return s.lastSent, s.lastIDs, s.lastTools
 }
 
-// guardFit is the last line of defence before a send (spec §3.10): refuse to send a payload
-// that cannot fit instead of corrupting the history with a truncated request. It is
-// deliberately conservative (98%) and tells the user what to do next.
+// guardFit is gone, and the reason belongs here rather than in a commit message: it was scar tissue from
+// the cap that was built backwards. Its forced compaction at 98% of the window existed to catch a trigger
+// that was reading the wrong number, and once the trigger read what it is specced to read (docs/design.md:
+// 254) the net had nothing left to catch. Its refusal was the worse half: it turned "compaction has no plan
+// on this path" into a dead run instead of a request the provider can price (docs/design.md:127-131), and
+// it logged that as "compaction (manual):" for a request nobody had pressed anything about. So: nothing
+// refuses a send on an estimate. With compact.auto or compact.inLoop switched off, an over-window request
+// now meets the provider's own 400 instead of our sentence about it — which is the same signal, cheaper to
+// be right about and impossible to be wrong alone.
 //
-// It reports whether the path changed underneath the caller. When its forced compaction commits, the
-// payload held by the caller is a description of a path that no longer exists - and the numbers it was
-// measured with are gone with it - so the turn has to be assembled again from storage. Skipping that was a
-// real bug: the guard measured the shrunken path, declared it fits, and let the oversized request go out
-// anyway, then remembered it as "the last payload actually sent". A second opinion from the same ruler is
-// not a courtesy to the impatient, it is the difference between a guard and a formality.
-//
-// The forced compaction it may run is given the caller's context, because it belongs to this run.
-// It used to run on context.Background(), which made it the one compaction no hand could reach: it is
-// not the manual summary Stop also knows about (nothing writes compactCancel), and it was not tied to
-// the run either - so stop answered "aborted" while a summary kept generating and then committed its
-// boundary into a path the person had just stopped. Now it dies with the run like the request it was
-// meant to prevent, and a summary writes nothing until it finishes, so nothing is lost.
-func (s *Session) guardFit(ctx context.Context, sizes *asm.Sizes) (bool, error) {
-	nctx := s.nctxLocked()
-	if nctx <= 0 {
-		return false, nil // unknown window: fail open, the provider will complain if it must
-	}
-	used, known := s.usedNow()
-	if !known {
-		// Nothing has been sent yet (or nothing reported usage): fall back to the estimate.
-		used = sizes.Total()
-	}
-	if used < nctx*98/100 {
-		return false, nil
-	}
-	// It does not fit: try one forced compaction before refusing.
-	res := s.compactHere(ctx, compact.TriggerManual, true)
-	if res.Committed {
-		s.emit(Event{Type: EvtCompact, Data: res})
-		used, known = s.usedNow()
-		if !known {
-			_, s2, err := s.sizesNow()
-			if err != nil {
-				return false, err
-			}
-			used = s2.Total()
-		}
-		if used < nctx*98/100 {
-			return true, nil
-		}
-	}
-	msg := fmt.Sprintf("context will not fit: %d tokens used, model window %d, threshold %d%%", used, nctx, s.Config().Compact.ThresholdPct)
-	if res.Skipped != "" {
-		msg += ": " + res.Skipped
-	}
-	return res.Committed, errors.New(msg)
-}
-
-// usedNow returns the real context usage of the last completed turn (spec §0: the trigger
-// never uses an estimate; only the pre-send guard falls back to one). Session.usageNow is
-// the one answer — cached number when the run's own response holds it, and a walk back
-// over the spine (stopping at the active compaction entry, spec 1.5) when it does not.
+// What it papered over is worth keeping in words, because it is the reason a second opinion from the same
+// ruler is not a courtesy: the guard once measured the path AFTER a compaction, declared it fits, and let
+// the payload assembled BEFORE that compaction go out anyway — sending exactly the request it had just
+// refused, while remembering it as "the last payload actually sent". Its forced compaction also ran on
+// context.Background() until late, which made it the one compaction no hand could reach: stop answered
+// "aborted" while a summary kept generating, then committed a boundary into a path the person had stopped.
+// usedNow returns the context usage the trigger compares against: the reported number for the last
+// completed turn, plus this session's token count of everything appended since (spec,
+// docs/design.md:254). "The trigger never uses an estimate" (§0) governs the first half — a prefix the
+// server has already priced is never re-guessed — and the appended term is not that number being
+// estimated: it is the part the server has not seen yet. Dropping it made the trigger read the last
+// accepted payload as though it were the one about to be sent, which is how a session sat at "64%"
+// while assembling a request 120% of its window (2026-11-22, 24k). Session.usageNow is the one answer
+// — cached number when the run's own response holds it, and a walk back over the spine (stopping at
+// the active compaction entry, spec 1.5) when it does not.
 func (s *Session) usedNow() (int, bool) {
 	return s.usageNow()
 }

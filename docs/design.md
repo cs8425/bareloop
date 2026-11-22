@@ -130,13 +130,15 @@ windows deep — and the run stops with
 `the context was compacted, please send again` - the next message is answered normally. **Refusing one
 request is the accepted design**, not a bug to pre-empt: until a request has been measured or refused
 there is no real number to split on, and splitting on a character estimate would compact a session the
-provider would have accepted. Nothing is guessed while `n_ctx` is unknown. The pre-send fit check
-therefore trusts a real measurement and otherwise only refuses what could not possibly be answered
-(more than 98% of the whole window).
+provider would have accepted. Nothing is guessed while `n_ctx` is unknown — and nothing refuses a send on a token estimate either. The
+pre-send fit check that did (`guardFit`, at 98% of the window) was scar tissue from the cap that had been
+built backwards, and it is gone: an over-window request now meets the provider's own 400, which is the same
+signal with a better source. The only pre-send check left is the body wall below, and the difference is that
+it measures something the provider prices exactly — bytes written — rather than tokens estimated.
 
 Two consequences worth knowing when you read the code: `force` overrides a *measurement* - a forced
-compaction ignores a trigger number that is known to be stale - but never a *policy*, so `compact.auto:
-false` and `compact.inLoop: false` still refuse and say what to do instead; and right after a compaction
+compaction ignores a trigger number that is known to be stale - but never a *policy*, so with `compact.auto:
+false` or `compact.inLoop: false` the rescue still declines to compact and says which switch to turn on; and right after a compaction
 `status.contextUsed` reports `0` / `contextKnown: false` until the next successful turn, because there is
 no measurement yet and pretending otherwise would drive the trigger off a guess.
 
@@ -171,7 +173,7 @@ The turn's own request is handled from the other two ends. A `413` that did happ
 the transport knows exactly how many bytes it wrote, so the refusal moves the ceiling on the spot, and the
 loop turns the dead end into a sentence with numbers in it (`request body (119.4 MiB) is over this
 endpoint's limit…`) rather than a run that cannot start. And a request already over the wall is not
-uploaded in order to find out: the pre-send check beside `guardFit` compares the path's wire estimate plus
+uploaded in order to find out: the pre-send check (`guardBody`) compares the path's wire estimate plus
 the measured skeleton against the ceiling and spends one forced compaction while there is still something
 to win. It acts at ninety percent of the wall, for two reasons that were seen in one sentence: the estimate
 reads low (0.001% on a path of nothing but images, several percent once tool results start quoting text),
@@ -252,16 +254,24 @@ the durable record.
 
 The path is the truth and exactly one assembler decides what leaves the process. A trigger is
 `contextUsed > n_ctx × threshold%`, where `contextUsed` is the reported usage of the last completed turn
-plus a token count of everything appended since. Two percentages of the window decide the cut:
-the kept tail has to fit `keepBudget%` and the summary itself has to fit
-`summaryCap%` — which is also `max_tokens` of the request that writes it, one number doing both
+plus a token count of everything appended since. That appended term is nothing at all in the ordinary case
+— the trigger runs the moment an answer finishes, before the next message is even read, so the number is
+purely the provider's — and it is exactly one thing otherwise: the tool result this loop still has to send.
+The estimate exists to weigh what must go out, not to predict a wall, and nothing refuses a send on it.
+Two percentages of the window decide the shape:
+`keepBudget%` says how much raw history the kept tail must REACH, and `summaryCap%` says how much room the
+summary itself may take — which is also `max_tokens` of the request that writes it, one number doing both
 jobs — two independent settings answering two questions, how much raw history to keep and
 how short the summariser must write. (The tail used to be `(threshold% - the summary cap%)`, and tightening
-the summary silently resized it.) A tail of 0 is a legal
-answer, and `minKeptMessages` is the floor under it: the tail is `max(budget, the newest N messages)`,
-rounded outward to a legal boundary, so `keepBudget: 0` means "keep the newest N raw messages
-and summarise everything older" — with N = 0 that is head + summary only, and it happens automatically,
-not just on demand. `minKeptUserTurns` cannot veto such a cut (it constrains turn boundaries, and a
+the summary silently resized it.)
+`keepBudget%` is a demand, not a ceiling: the search takes the deepest legal cut whose tail still reaches
+it, so the tail rounds OUTWARD past the budget rather than collapsing below it. What bounds a demand is
+reach, not permission — the tail is never asked for more than (a) what still leaves a region worth a
+summary call (`minSummarizeTokens`) or (b) what the transport can carry, when a byte wall is in force. So a
+tail of 0 is a legal answer in exactly two cases: nothing was demanded (`keepBudget: 0` with
+`minKeptMessages: 0`), or that reach left nothing to keep. It is NOT the answer to "the newest message is
+bigger than the budget" — that collapse used to hand the model a summary with no question in it, and it is
+the reason the percentage was cut out in token units at all. `minKeptUserTurns` cannot veto such a cut (it constrains turn boundaries, and a
 cut floored by `minKeptMessages` has no turn boundary to constrain). A cut is reported as split when
 it is not a user-message span boundary: phase 2 of the search *moves* the cut rather than relabelling
 one, so a cut that still lands on a `user` message is an ordinary boundary even though phase 1 refused

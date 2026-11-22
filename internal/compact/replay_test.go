@@ -23,17 +23,16 @@ func TestTippingPlansAgainstThePrefixThatTips(t *testing.T) {
 	// tip so that the running total crosses after exactly 4 entries.
 	level := totals[3] + (totals[4]-totals[3])/2
 
-	virt, vsizes := Tipping(path, sizes, level)
+	virt, tok := Tipping(path, TokenRuler(sizes, path, selNCtx, Params{}), level)
 	if got, want := strings.Join(ids(virt), ","), "a,b,c,d"; got != want {
 		t.Fatalf("the virtual path is %s, want the prefix that first crosses the line", got)
 	}
-	if vsizes.Total() != totals[4] {
-		t.Fatalf("the planning table totals %d, want the tipped prefix with its head: %d", vsizes.Total(), totals[4])
+	if tok.Total() != totals[4] {
+		t.Fatalf("the planning ruler totals %d, want the tipped prefix with its head: %d", tok.Total(), totals[4])
 	}
-	suf, order := vsizes.Suffix()
-	if len(order) != 4 || suf[0] != totals[4]-sizes.Head() {
-		t.Fatalf("Select walks suffix[0]=%d over %d entries; the tipped prefix costs %d without its head",
-			suf[0], len(order), totals[4]-sizes.Head())
+	if tok.Len() != 4 || tok.Entries() != totals[4]-sizes.Head() {
+		t.Fatalf("Select walks %d entries totalling %d; the tipped prefix costs %d without its head",
+			tok.Len(), tok.Entries(), totals[4]-sizes.Head())
 	}
 	// The full table is a separate read of the same prices, not a mutated one.
 	if sizes.Total() != totals[len(path)] {
@@ -48,14 +47,15 @@ func TestTippingLetsAnUntippedPathThrough(t *testing.T) {
 	path := region(10)
 	sizes := asm.DeriveSizes(&asm.Built{Entries: path}, 50)
 
-	virt, vsizes := Tipping(path, sizes, sizes.Total())
-	if len(virt) != len(path) || vsizes != sizes {
+	tok := TokenRuler(sizes, path, selNCtx, Params{})
+	virt, got := Tipping(path, tok, sizes.Total())
+	if len(virt) != len(path) || got != tok {
 		t.Fatal("a path that never crosses the line is the planning path")
 	}
-	if virt, vsizes := Tipping(path, sizes, 0); len(virt) != len(path) || vsizes != sizes {
+	if virt, got := Tipping(path, tok, 0); len(virt) != len(path) || got != tok {
 		t.Fatal("no line means no cut")
 	}
-	if virt, _ := Tipping(nil, sizes, 1); virt != nil {
+	if virt, _ := Tipping(nil, tok, 1); virt != nil {
 		t.Fatal("an empty path has nothing to tip")
 	}
 }

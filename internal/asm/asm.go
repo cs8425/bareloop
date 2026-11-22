@@ -901,11 +901,23 @@ func join(xs []string, sep string) string {
 // Estimate is the bytes/4 fallback size for a message with no real server data (spec §2.4:
 // only for the unsent tail). Attachments use fixed reference costs: image ~1000.
 //
+// Nothing here is clipped on the way back out, and that is a rule rather than an oversight: a request
+// whose bytes differ from the last one sent forfeits the provider's prompt cache (docs/design.md: the
+// summary request's prefix is byte-identical for exactly this reason), so a ceiling can only ever be
+// applied on the way IN — before an entry has ever been on the wire. structuredMax is the one ceiling
+// that predates a payload's first send, which is why it is priced here.
+//
 // structuredMax is the ceiling this payload's assembler will apply to a tool's structuredContent; 0
 // asks for the default. It is a parameter instead of a constant because the estimate has to answer
 // the same question the assembler answers — what can this entry cost on the wire — and that answer
 // now depends on what the session asked to be shown.
 func Estimate(e *ir.Entry, structuredMax int) int {
+	return EstimateClipped(e, structuredMax, 0)
+}
+
+// EstimateClipped is Estimate for a payload that also caps a tool call's arguments: the same pricing,
+// except that an entry is worth the arguments it can actually send. argsMax 0 means no ceiling.
+func EstimateClipped(e *ir.Entry, structuredMax, argsMax int) int {
 	if e == nil {
 		return 0
 	}

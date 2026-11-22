@@ -129,7 +129,7 @@ func (s *Session) compactHere(ctx context.Context, trig compact.Trigger, force b
 			return res
 		}
 	}
-	return s.doCompact(ctx, trig, manual, "", opts...)
+	return s.doCompact(ctx, trig, manual, force, "", opts...)
 }
 
 // CompactNow is trigger T3: the user pressed the button. Manual compaction bypasses the
@@ -174,7 +174,7 @@ func (s *Session) CompactNow(ctx context.Context, instruction string) (CompactRe
 	s.emitState()
 	defer s.endManualCompaction()
 
-	r := s.runCompact(ctx, compact.TriggerManual, true, instruction)
+	r := s.runCompact(ctx, compact.TriggerManual, true, false, instruction)
 	return r, nil
 }
 
@@ -263,7 +263,7 @@ func (s *Session) leaveCompaction() {
 }
 
 // doCompact wraps runCompact with the lock.
-func (s *Session) doCompact(ctx context.Context, trig compact.Trigger, manual bool, instruction string, opts ...byteRound) CompactResult {
+func (s *Session) doCompact(ctx context.Context, trig compact.Trigger, manual, force bool, instruction string, opts ...byteRound) CompactResult {
 	if !s.enterCompaction() {
 		r := CompactResult{Trigger: trig, Manual: manual}
 		r.Skipped = string(compact.ReasonAlreadyActive)
@@ -271,7 +271,7 @@ func (s *Session) doCompact(ctx context.Context, trig compact.Trigger, manual bo
 		return r
 	}
 	defer s.leaveCompaction()
-	return s.runCompact(ctx, trig, manual, instruction, opts...)
+	return s.runCompact(ctx, trig, manual, force, instruction, opts...)
 }
 
 // runCompact is the whole compaction run: plan, summarise, gate, commit — replayed until the
@@ -289,11 +289,11 @@ func (s *Session) doCompact(ctx context.Context, trig compact.Trigger, manual bo
 // as if it were the only one. A gate skip aborts the whole replay: the rounds already committed are
 // real compactions and stay, which is what a stop mid-catch-up meant in the one-message-at-a-time
 // world this replays.
-func (s *Session) runCompact(ctx context.Context, trig compact.Trigger, manual bool, instruction string, opts ...byteRound) CompactResult {
+func (s *Session) runCompact(ctx context.Context, trig compact.Trigger, manual, force bool, instruction string, opts ...byteRound) CompactResult {
 	res := CompactResult{Trigger: trig, Manual: manual}
 	for round := 1; ; round++ {
 		var more bool
-		res, more = s.compactOnce(ctx, trig, manual, instruction, round, wantsBytes(opts), res)
+		res, more = s.compactOnce(ctx, trig, manual, force, instruction, round, wantsBytes(opts), res)
 		if !more {
 			return res
 		}
@@ -310,9 +310,19 @@ const maxReplayRounds = 100
 // is still over the line, commitRound). res carries across rounds and the report aggregates: the
 // per-round fields describe the last round, SummaryUsage is every round's bill — while each
 // committed entry carries only what its own round spent, never the run's running total.
-func (s *Session) compactOnce(ctx context.Context, trig compact.Trigger, manual bool, instruction string, round int, wire bool, res CompactResult) (CompactResult, bool) {
+func (s *Session) compactOnce(ctx context.Context, trig compact.Trigger, manual, force bool, instruction string, round int, wire bool, res CompactResult) (CompactResult, bool) {
 	cfg := s.Config()
 	p := cfg.Compact
+	// A round the provider forced out of us is never "not worth a call". minSummarizeTokens exists to spare
+	// pointless traffic, not to brick a session, and after a 400 the compaction is the only lever left. The
+	// case that made this visible (normal/64k/cjk, 2026-11-22): the owed-send floor held M5 and the error
+	// reply out of the region, which left only the older summaries to fold — a region our ruler priced far
+	// below minSummarizeTokens — so the rescue answered "no legal boundary keeps enough context" and the run
+	// died with an unanswered question that would have fitted on its own. Only for a forced round, and only
+	// for the in-loop trigger: a manual /compact still means "show me whether there is anything to fold".
+	if force && trig == compact.TriggerInLoop {
+		p.MinSummarizeTokens = 0
+	}
 	// The body ceiling gets a vote on where the cut lands, and outside a 413 round only in the direction
 	// of cutting deeper (compact.Params.MaxWireBytes). Without it a path of images is planned as if
 	// history were free in bytes: the token budget happily keeps twenty-five screenshots because they are
@@ -345,7 +355,11 @@ func (s *Session) compactOnce(ctx context.Context, trig compact.Trigger, manual 
 	if wire {
 		if pct := p.KeepPct(); pct > 0 {
 			p.WireBudgetBytes = sizes.WireTotal() * pct / 100
-			s.logf("compaction: this round sizes the kept tail in bytes — %s of the %s the path weighs (keepBudget %d%%), because the wall was measured and not predicted",
+			// Parked with the rest of the post-body work: this number no longer decides the cut — the token
+			// ruler does, in every round — so it is reported as the byte allowance the wall was asked about,
+			// not as "the unit the tail is graded in". When the body comes back into scope, this is the line
+			// that either becomes a wall input or goes away.
+			s.logf("compaction: this round was asked by the body wall — the byte allowance is %s of the %s the path weighs (keepBudget %d%%); the cut is still decided in tokens",
 				humanBytes(p.WireBudgetBytes), humanBytes(sizes.WireTotal()), pct)
 		}
 	}
@@ -361,11 +375,22 @@ func (s *Session) compactOnce(ctx context.Context, trig compact.Trigger, manual 
 	// and is restored by the next completion, while usedNow's real subject — the payload before the
 	// first commit — no longer exists. Its before is the estimate of what the path is.
 	replay := round > 1
-	if !manual && !available && !replay {
+	// "No measurement, so do not guess" is a rule for a round we start on our own: without a number a
+	// voluntary compaction might fold a conversation that was perfectly well off. A FORCED round has its
+	// measurement already in hand — the server just refused this very payload — and skipping there is how a
+	// session cannot bootstrap: at 1 token per byte the first turn of a dense session is refused, so no usage
+	// ever arrives, so the rescue declines to act, so the same oversized request goes out again
+	// (normal/64k/dense and agentloop/64k/dense, 2026-11-24: "real context usage unavailable: not guessing"
+	// three times over, with I2 losing M3, M4 and M5 to summaries nothing ever answered).
+	if !manual && !available && !replay && !force {
 		res.Skipped = string(compact.ReasonNoUsage)
 		return res, false
 	}
-	if replay {
+	// Where there is no server number to report, the ruler's estimate of the path is what we print, and it
+	// says so: replay rounds already do this (§1.5 zeroes usedNow at the first commit), and a bootstrap round
+	// has nothing else. Refusing to guess the TRIGGER is the discipline above; naming the size we are working
+	// from is not a guess, it is the only number in the room.
+	if replay || !available {
 		res.Before = sizes.Total()
 	} else {
 		res.Before = before
@@ -377,12 +402,111 @@ func (s *Session) compactOnce(ctx context.Context, trig compact.Trigger, manual 
 	// past that point each round is asked only about the bytes up to the tipping message, and the
 	// entries behind it do not exist for this round's plan, request, or bill.
 	level := p.TriggerLevel(nctx)
-	virt, vsizes := compact.Tipping(region, sizes, level)
+	// One ruler per round, in the currency that round is graded in: tokens normally, bytes on the round a
+	// measured wall refused — where the kept tail is a fifth of what the path weighs instead of a fifth of
+	// the window, because the two disagree by four orders of magnitude on a path of images.
+	// This is the whole fork that used to live inside Select, and it lives here because this is the only
+	// place that knows whether the wall was measured: Select is told which ruler to use and never asks what
+	// unit it is holding.
+	// One currency decides the cut, always tokens. The post-body round used to swap the deciding ruler to
+	// bytes (WireBudgetBytes acting as a floor), and that is the half parked with the body work: a byte
+	// floor demanded MORE of the kept tail than the wall could carry — it kept the 800 KiB entry that had
+	// just been refused for being 800 KiB. What still works here is the carrier below, where bytes are only
+	// ever a maximum, and a maximum never fights the search over direction.
+	lineRuler := compact.TokenRuler(sizes, region, nctx, p)
+	virt, tok := compact.Tipping(region, lineRuler, level)
+	vsizes := sizes
+	if vsizes != nil {
+		vsizes = sizes.View(virt)
+	}
 	if replay {
 		s.logf("compaction (%s): replay round %d: %d of %d entries, the virtual path is ~%d tokens against the %d-token line",
 			trig, round, len(virt), len(region), vsizes.Total(), level)
 	}
-	plan, ok := compact.Select(virt, vsizes, nctx, p)
+	// The byte ruler that used to be handed over as a second, carrying scale is parked with the post-body
+	// work (it is the same thing that stopped the token path from being judged on its own): the cut here is
+	// decided in tokens, and KeptWire is reported only where the body round still computes it.
+	// A truncated round's planning path IS its full path, and keepBudget is measured against it: the normal
+	// round prices the demand against the window, the replay round prices it against the sub-path it holds.
+	// The distinction is not arithmetic tidiness — the tail is a promise about raw history. Subtracting what
+	// the round inherits (which is what this used to do) drove the demand to zero, and a zero demand let the
+	// round keep nothing from its own path: the newest, still-unanswered user message went into the summary
+	// and the session answered everything except the thing it was asked. That is the original defect wearing
+	// a new coat — a summary with no question in it — and a percentage of the path cannot produce it, because
+	// the path is never empty when there is something to compact.
+	planner := tok
+	if len(virt) < len(region) {
+		holds := tok.Region(tok.Len())
+		planner = tok.WithBudget(p.Budget(holds))
+		s.logf("compaction (%s): the planning path is %d of %d entries, so keepBudget is measured against it: %d tokens of the %d this round holds (a sub-path is this round's full path)",
+			trig, len(virt), len(region), planner.Budget(), holds)
+	}
+	// A pre-send trigger may not replace the entries whose weight justified it. The appended-since term says
+	// "we still owe these a send"; a cut that swallows them answers "we will summarize them instead", and
+	// that is how a question vanished before it was asked (normal/64k/cjk, 2026-11-22: T2 fired on 44,091
+	// measured + 22,025 owed against a 65,536-token window, and the request that finally went out weighed 104
+	// bytes — the model never read the message that caused the round). Fed through §2 ④ so Select stays pure
+	// geometry: owing N unsent entries is exactly "keep at least N entries". Only on a full-path round, and
+	// that is not a hedge: on a truncated (replay) round the owed entries sit ABOVE the planning path and are
+	// carried whatever the cut decides, so demanding they be kept from the sub-path would over-constrain the
+	// one round that has the least room to move. If the floor leaves nothing worth summarising, Select
+	// refuses, and a pre-send refusal is simply "send it" — which is the design: 400, then replay.
+	if trig == compact.TriggerInLoop && len(virt) == len(region) {
+		if owed := s.unsentTailCount(); owed > 0 && p.MinKeptMessages < owed {
+			p.MinKeptMessages = owed
+			s.logf("compaction (%s): %d entries at the tip are still owed a send, so this round may not replace them (minKeptMessages raised to %d)",
+				trig, owed, owed)
+		}
+	}
+	plan, ok := compact.Select(virt, planner, p)
+	// Detection only, not policy: a round whose region is nothing but earlier summaries re-folds its own
+	// output — path length and body bytes both survive it, and the summary text barely changes. ds4-role ran
+	// exactly that every round (540 entries, replaced=1, before=210732 after~208560) until phase 1 stopped
+	// answering at minKeptUserTurns 0. It stays a log rather than a rule so the field can say how often it
+	// happens, and at what cost, before anyone decides what it should refuse.
+	if ok && plan != nil && plan.Cut > 0 && onlySummaries(virt[:plan.Cut]) {
+		s.logf("compaction (%s): the region is %d entries and every one of them is an earlier summary — this round re-folds its own output, so nothing but the summary text will change",
+			trig, plan.Cut)
+	}
+	// An empty cut answers for the VIRTUAL path, and the real path may continue above the tipping
+	// point. Those entries were declared only "not there this round" (docs/compact-logic.md §5) — never
+	// replaced: the next round's window is "[cmp1, kept…, …msgY]" (docs/design.md:227), so they have to
+	// survive into it. "Keep nothing" is therefore truly empty only when the round planned against the
+	// whole path; otherwise the boundary is the first entry beyond the virtual path, and §6's "absent ⇔
+	// empty kept" is not a licence to delete what this round never read.
+	//
+	// That first unread row may be a tool result whose call is the entry this round tipped over, and a
+	// kept tail may not open on an orphan (rule ①), so it steps forward to the next legal start: the
+	// odd result is replaced rather than carried — its call was read by the summariser, and pulling the
+	// huge entry that just tipped the window back into the tail would undo the round's whole point.
+	carried := false
+	if plan != nil && plan.Empty && len(virt) < len(region) {
+		i := len(virt)
+		for i < len(region) && !compact.LegalBoundary(region[i]) {
+			i++
+		}
+		if i < len(region) {
+			bid := region[i].ID
+			plan.BoundaryID = &bid
+			plan.Empty = false
+			plan.Replaced = i // what the commit actually replaces, which may be more than this round read
+			// Priced in the real path's currency: `tok` is this round's VIEW ruler, and everything from
+			// here on sits above the virtual path it covers, so it would answer 0 for all of it.
+			kept, keptWire := 0, 0
+			if sizes != nil {
+				for _, e := range region[i:] {
+					kept += sizes.Tokens(e.ID)
+					if sz, ok := sizes.Get(e.ID); ok {
+						keptWire += sz.Wire
+					}
+				}
+			}
+			plan.KeptTokens, plan.KeptWire = kept, keptWire
+			carried = true
+			s.logf("compaction (%s): empty cut carried %d of %d entries above the virtual path (boundary %s, ~%d tokens kept, this round read %d)",
+				trig, len(region)-i, len(region), bid, plan.KeptTokens, len(virt))
+		}
+	}
 	if plan != nil {
 		res.Replaced = plan.Replaced
 		res.Summarized = plan.SummarizeTokens
@@ -397,17 +521,28 @@ func (s *Session) compactOnce(ctx context.Context, trig compact.Trigger, manual 
 	}
 	if !ok {
 		res.Skipped = string(plan.Reason)
-		s.logf("compaction (%s): skipped: %s", trig, plan.Reason)
+		if plan.Detail != "" {
+			// The reason names the rule; the detail names the geometry, and it is the part anyone acting on
+			// this line needs (which knob, and for how little room it leaves).
+			s.logf("compaction (%s): skipped: %s — %s", trig, plan.Reason, plan.Detail)
+		} else {
+			s.logf("compaction (%s): skipped: %s", trig, plan.Reason)
+		}
 		return res, false
 	}
 	res.SummaryCap = p.SummaryCap(nctx)
-	if plan.KeptTokens > plan.Budget {
-		// The kept tail is bigger than the budget the user configured, and minKeptMessages is the only
-		// thing that can do that (§2.1). Say it out loud: a reader who compares this tail with keepBudget
-		// finds no configuration that explains it, and starts doubting the arithmetic
-		// instead of the floor they set.
-		s.logf("compaction (%s): kept tail %d tokens over its %d-token budget (minKeptMessages %d wins over the cap)",
+	// keepBudget is a demand and the cut rounds outward to the first entry that reaches it, so a tail a
+	// little over budget is the normal answer and needs no explanation. Two cases do: a message floor
+	// asking for more than the tokens demanded (a number a reader cannot derive from keepBudget at all),
+	// and a tail overshooting by more than the demand itself — which says one entry is bigger than the
+	// whole budget, the shape that makes compaction impossible one message further out.
+	switch {
+	case p.MinKeptMessages > 0 && plan.KeptTokens > plan.Budget:
+		s.logf("compaction (%s): kept tail %d tokens against a %d-token demand: minKeptMessages %d asked for more",
 			trig, plan.KeptTokens, plan.Budget, p.MinKeptMessages)
+	case plan.KeptTokens > plan.Budget*2 && !carried:
+		s.logf("compaction (%s): kept tail %d tokens against a %d-token demand: a single entry is heavier than keepBudget, so the floor overshoots",
+			trig, plan.KeptTokens, plan.Budget)
 	}
 	if plan.WireBudget > 0 && plan.KeptWire > plan.WireBudget {
 		// The same honesty in the other currency: a byte cap can be overruled by the floors too, and a
@@ -703,6 +838,11 @@ func (s *Session) summarize(ctx context.Context, cfg Config, p compact.Params, p
 	virt []*ir.Entry, vsizes *asm.Sizes, refs payloadRefs, extra string, attempt int, round int, record func(ir.SummaryAttempt)) (string, int, error) {
 
 	nctx := s.nctxLocked()
+	// The ruler this round measures the path with, from the same table the caller handed over: the two
+	// gates below compare a request against a line, and both halves of that comparison now come from one
+	// place instead of re-adding the head inline next to a locally held window.
+	tok := compact.TokenRuler(vsizes, virt, nctx, s.Config().Compact)
+
 	// How far the round is asked. The narrow rule (the cut alone) stays spellable through
 	// summaryScope:"region"; it is the one that lost the thread, because a summariser that never sees the
 	// part of the conversation still standing writes down what was dropped instead of where the work is.
@@ -712,6 +852,26 @@ func (s *Session) summarize(ctx context.Context, cfg Config, p compact.Params, p
 		scope = plan.Cut
 	}
 	instrTok := compact.TextTokens(p.SummaryInstruction(plan.Split)) + compact.TextTokens(extra)
+
+	// A size refusal outlives the call that collected it. summarize is entered once per attempt and once per
+	// trigger, and scope restarts at the whole planning path each time, which is how the same 28,380-token
+	// ask went out six times in one cell and collected the same answer every time. So the window's refusal
+	// is honoured here the way bodyCeiling honours a refused body: the question starts under what was
+	// already refused, and the comparison is made on this ruler (see noteAskRefused for why the server's own
+	// number is the wrong half of that test).
+	if ceiling := s.askCeiling(nctx); ceiling > 0 && tok.Region(scope) >= ceiling {
+		for k := scope - 1; k >= 1; k-- {
+			if !compact.LegalBoundary(virt[k]) {
+				continue
+			}
+			if tok.Region(k) < ceiling {
+				s.logf("compaction: this window already refused an ask of %d tokens on this ruler, so the question starts at %d entries instead of %d",
+					ceiling, k, scope)
+				scope = k
+				break
+			}
+		}
+	}
 
 	// The byte wall, cut here rather than discovered later (maxbytes.go). The summary request reads the
 	// whole path, which makes it about as big as the conversation it is being asked to shrink: on a
@@ -724,13 +884,18 @@ func (s *Session) summarize(ctx context.Context, cfg Config, p compact.Params, p
 	// those entries are the kept tail, and they survive the compaction verbatim, so the only thing the
 	// summariser loses is a second copy of something still standing next to the summary.
 	ceil := s.bodyCeiling()
+	// maxAskCuts bounds how many times the question is narrowed after refusals. The arithmetic above is
+	// meant to land in one cut; a fourth refusal is not a rounding error, it means the window cannot hold
+	// this round's region at all — and every cut is an upload, cheap in generated tokens but not free.
+	const maxAskCuts = 4
+	askCuts := 0
 	var req llm.Request
 	for cuts := 0; ; cuts++ {
 		asked := virt[:scope]
 		// The round's conversation is the planning path's own bytes, as far as the scope reaches.
 		prefix, sliced := refs.through(scope)
 		call := p.BuildRequest(nctx, prefix, refs.tools, plan.Split, extra)
-		if p.SummaryMode != compact.ModePrefixStable || !sliced || vsizes.Total()+instrTok > nctx {
+		if p.SummaryMode != compact.ModePrefixStable || !sliced || tok.Total()+instrTok > tok.Limit() {
 			// Three roads to the flat transcript, all of them "these bytes cannot carry this question".
 			// Shape B (mode "transcript") asks with no cache affinity, so the region itself is the payload
 			// (spec §3.1). A payload whose ids did not describe its messages has nothing that may be
@@ -743,7 +908,7 @@ func (s *Session) summarize(ctx context.Context, cfg Config, p compact.Params, p
 			// nothing is not lossy, it is wrong.
 			call = p.BuildRequest(nctx, nil, refs.tools, plan.Split, extra)
 			src := asked
-			if sliced && vsizes.Total()+instrTok > nctx {
+			if sliced && tok.Total()+instrTok > tok.Limit() {
 				// Every entry bigger than what one request could read is clipped to its beginning and end; a
 				// path that overfits without any single oversized entry can only hope the flattening itself
 				// saved enough — the structuredContent a transcript drops is all it has to give.
@@ -751,7 +916,7 @@ func (s *Session) summarize(ctx context.Context, cfg Config, p compact.Params, p
 				var clipped int
 				src, clipped = compact.ClipOversized(asked, free)
 				s.logf("compaction: this round's path read as bytes would be ~%d tokens against a %d-token window; %d entries go as a flat transcript (%d oversized messages read only at their beginning and end)",
-					vsizes.Total()+instrTok, nctx, len(src), clipped)
+					tok.Total()+instrTok, nctx, len(src), clipped)
 			} else if !sliced {
 				s.logf("compaction: the payload could not be sliced, so %d entries go to the summariser as a flat transcript", len(src))
 			}
@@ -771,81 +936,163 @@ func (s *Session) summarize(ctx context.Context, cfg Config, p compact.Params, p
 		}
 		req.Messages = wireMsgs
 
-		if ceil <= 0 {
-			break // nobody has said where the wall is: ask as planned, and learn from a refusal
-		}
-		n := s.bodyBytesOf(req)
-		if n == 0 {
-			break // this provider cannot size a request, so the wall cannot be checked before sending
-		}
-		if n <= ceil {
-			if cuts > 0 {
-				s.logf("compaction: the summary request fits after cutting: %s against a %s limit, reading %d of %d entries",
-					humanBytes(n), humanBytes(ceil), scope, len(virt))
+		if ceil > 0 {
+			// The byte wall, expressed as "cut and rebuild" rather than break, so that the send below can
+			// re-enter this loop when the provider refuses the ask for its size.
+			n := s.bodyBytesOf(req)
+			switch {
+			case n == 0:
+				// this provider cannot size a request, so the wall cannot be checked before sending
+			case n <= ceil:
+				if cuts > 0 {
+					s.logf("compaction: the summary request fits after cutting: %s against a %s limit, reading %d of %d entries",
+						humanBytes(n), humanBytes(ceil), scope, len(virt))
+				}
+			case scope <= plan.Cut:
+				// The floor is the cut: a summariser may read less of the path than the round replaces, but
+				// then it is writing down a region it was never shown. Below that line the honest answer is
+				// not to ask at all, and not to ask twice — the size is measured, so re-sending is re-uploading
+				// bytes this server has already refused.
+				msg := fmt.Sprintf("the narrowest summary this round can ask is %s and this endpoint takes %s: raise llm.maxRequestBodyBytes, or shrink what the round keeps (keepBudget, minKeptMessages)",
+					humanBytes(n), humanBytes(ceil))
+				s.logf("compaction: %s (reading %d entries, which is the floor the round cannot go below)", msg, scope)
+				record(ir.SummaryAttempt{Attempt: attempt, Failed: "not sent: " + msg})
+				return "", 0, fmt.Errorf("%w: %s", errBodyCeiling, msg)
+			default:
+				// What the request holds besides the entries (the skeleton, the instruction, and whatever the
+				// estimate leaves out) is measured at this scope and treated as fixed while the search picks how
+				// many entries survive: it is a few percent of a request this size, and deriving it exactly for
+				// every candidate would mean building the request again for each one.
+				fixed := n - vsizes.WirePrefix(scope)
+				want := fitScope(vsizes, plan.Cut, scope-1, ceil-fixed)
+				stay := "stay"
+				if scope-want == 1 {
+					stay = "stays"
+				}
+				s.logf("compaction: the summary request is %s against a %s limit, so the round is asked about %d of %d entries (%d of the kept tail %s out of the question)",
+					humanBytes(n), humanBytes(ceil), want, len(virt), scope-want, stay)
+				scope = want
+				continue
 			}
-			break
 		}
-		if scope <= plan.Cut {
-			// The floor is the cut: a summariser may read less of the path than the round replaces, but
-			// then it is writing down a region it was never shown. Below that line the honest answer is
-			// not to ask at all, and not to ask twice — the size is measured, so re-sending is re-uploading
-			// bytes this server has already refused.
-			msg := fmt.Sprintf("the narrowest summary this round can ask is %s and this endpoint takes %s: raise llm.maxRequestBodyBytes, or shrink what the round keeps (keepBudget, minKeptMessages)",
-				humanBytes(n), humanBytes(ceil))
-			s.logf("compaction: %s (reading %d entries, which is the floor the round cannot go below)", msg, scope)
-			record(ir.SummaryAttempt{Attempt: attempt, Failed: "not sent: " + msg})
-			return "", 0, fmt.Errorf("%w: %s", errBodyCeiling, msg)
-		}
-		// What the request holds besides the entries (the skeleton, the instruction, and whatever the
-		// estimate leaves out) is measured at this scope and treated as fixed while the search picks how
-		// many entries survive: it is a few percent of a request this size, and deriving it exactly for
-		// every candidate would mean building the request again for each one.
-		fixed := n - vsizes.WirePrefix(scope)
-		want := fitScope(vsizes, plan.Cut, scope-1, ceil-fixed)
-		stay := "stay"
-		if scope-want == 1 {
-			stay = "stays"
-		}
-		s.logf("compaction: the summary request is %s against a %s limit, so the round is asked about %d of %d entries (%d of the kept tail %s out of the question)",
-			humanBytes(n), humanBytes(ceil), want, len(virt), scope-want, stay)
-		scope = want
-	}
 
-	s.emit(Event{Type: EvtCompact, Data: map[string]any{"stage": "summarizing", "attempt": attempt, "round": round}})
-	started := time.Now()
-	res, err := s.provider.Complete(ctx, req)
-	att := ir.SummaryAttempt{Attempt: attempt, Ms: time.Since(started).Milliseconds()}
-	if err != nil {
-		// Nil-safe for the same reason as the chain: a failed call has a Result only if the
-		// provider read one before it died.
-		if res != nil && res.Usage != nil {
-			att.Usage = res.Usage
+		s.emit(Event{Type: EvtCompact, Data: map[string]any{"stage": "summarizing", "attempt": attempt, "round": round}})
+		started := time.Now()
+		sres, serr := s.provider.Complete(ctx, req)
+		att := ir.SummaryAttempt{Attempt: attempt, Ms: time.Since(started).Milliseconds()}
+		if serr != nil && isContextOverflow(serr.Error()) {
+			// A size refusal is not a failed attempt: it is a measurement of the one number the table did
+			// not have — what this ask really costs — and the window it must fit is already in hand, because
+			// a replay round runs on the number the provider reported. So cut the ask and re-ask it: from the
+			// near end, since `asked` is a prefix and the cache affinity rests on the prefix, and down to a
+			// legal boundary, since an ask that ends on an unanswered tool call is a worse question than a
+			// shorter one.
+			//
+			// The table decides how far to cut; the refusal decides that cutting is mandatory. That order is
+			// the whole point on a session whose server bills hungrier than runes/4 (a Chinese conversation is
+			// the everyday case, not a stress case): the table will insist this scope already fits, and sending
+			// it again unchanged would be re-uploading a refusal we already own.
+			refused, refWindow := sizeRefusal(serr.Error())
+			if refWindow > 0 && refWindow < nctx {
+				nctx = refWindow // the number the request was measured against outranks the one we remembered
+			}
+			budget := nctx - instrTok
+			// How much the near end has to give up, translated into OUR table's units — which is the honest
+			// translation and not a calibration: the refusal says the same ask really cost `refused` while that
+			// ask reads `table` to us, and the ratio between the two is exactly the error this cut has to
+			// survive. Nothing is assumed about the tokenizer or persisted as a rate; both numbers belong to
+			// this request and this server. With no numbers in the error, over stays the raw difference and the
+			// walk below still guarantees a strictly smaller ask.
+			table, over := tok.Region(scope), 0
+			if refused > 0 {
+				// Remembered on this ruler, for this window: the next call into summarize starts under it
+				// instead of discovering the same wall with the same upload. Path weight only, with the
+				// instruction deliberately left out of both sides: the instruction changes between attempts, and
+				// when it was part of the fingerprint two refusals 16 tokens apart let the same seven entries
+				// upload twice (replay/256k/dense, 2026-11-24). A few hundred constant tokens must not decide
+				// whether this is the payload we already had refused.
+				s.noteAskRefused(nctx, table)
+			}
+			if refused > budget {
+				over = refused - budget
+				if table > 0 && refused > table {
+					over = over * table / refused
+				}
+			}
+			next, fallback := -1, -1
+			// The walk stops at 1, not at plan.Cut, and that is deliberate: the byte wall above treats the cut
+			// as a floor, and on a full-path round that is right. But a TRUNCATED round with an empty cut — the
+			// shape the ~= aim produces, where the inherited entries alone already satisfy keepBudget — has its
+			// cut at the far end of the ask, so a floor there blocks every cut and the session asks the same
+			// refused question once per attempt forever (fifteen times in the field). Going below the cut costs
+			// less than it sounds here: the newest entries of such a round are carried above the virtual path
+			// verbatim, so what leaves the question is middle history, not the thread being answered.
+			// The search runs from the near end inward, so a k at or above the cut still wins whenever one fits:
+			// the cut stays the preference, and only becomes breakable when nothing above it can be asked.
+			for k := scope - 1; k >= 1; k-- {
+				if !compact.LegalBoundary(virt[k]) {
+					continue
+				}
+				if fallback < 0 {
+					fallback = k // the deepest legal step, whatever the arithmetic says
+				}
+				if tok.Region(k) <= budget && table-tok.Region(k) >= over {
+					next = k
+					break
+				}
+			}
+			if next < 0 {
+				next = fallback
+			}
+			if next < 0 || next >= scope || askCuts >= maxAskCuts {
+				// Only the region itself is left to ask about, and that was just refused too. The compaction
+				// stops here with both numbers, rather than asking a fourth, fifteenth, hundred-and-sixty-fifth
+				// time — which is what a session did before this branch existed, on bytes it had already paid.
+				msg := fmt.Sprintf("the summary request does not fit the %d-token context even at its narrowest: this round must write down %d entries (~%d tokens) and the provider refused them",
+					nctx, scope, tok.Region(scope))
+				s.logf("compaction: %s", msg)
+				att.Failed = "not sent: " + msg
+				record(att)
+				return "", 0, errors.New(msg)
+			}
+			s.logf("compaction: the summary request was refused as too large (~%d tokens against a %d-token window), so it is asked about %d of %d entries instead of %d (a size refusal does not burn an attempt: that budget is for a summary worth rewriting)",
+				refused, nctx, next, len(virt), scope)
+			askCuts++
+			scope = next
+			continue
 		}
-		att.Failed = err.Error()
+		if serr != nil {
+			// Nil-safe for the same reason as the chain: a failed call has a Result only if the
+			// provider read one before it died.
+			if sres != nil && sres.Usage != nil {
+				att.Usage = sres.Usage
+			}
+			att.Failed = serr.Error()
+			record(att)
+			return "", 0, serr
+		}
+		att.Usage = sres.Usage
+		text := strings.TrimSpace(sres.Content)
+		if text == "" {
+			reason, tokens := "unknown", "n/a"
+			if sres.FinishReason != "" {
+				reason = sres.FinishReason
+			}
+			if sres.Usage != nil {
+				tokens = fmt.Sprint(sres.Usage.CompletionTokens)
+			}
+			att.Failed = fmt.Sprintf("empty summary (finish_reason %s, %s completion tokens, %d characters of reasoning)",
+				reason, tokens, len(sres.Reasoning))
+			record(att)
+			return "", 0, errors.New(att.Failed)
+		}
 		record(att)
-		return "", 0, err
-	}
-	att.Usage = res.Usage
-	text := strings.TrimSpace(res.Content)
-	if text == "" {
-		reason, tokens := "unknown", "n/a"
-		if res.FinishReason != "" {
-			reason = res.FinishReason
+		reported, reasoned := 0, len(sres.Reasoning)
+		if sres.Usage != nil {
+			reported = sres.Usage.CompletionTokens
 		}
-		if res.Usage != nil {
-			tokens = fmt.Sprint(res.Usage.CompletionTokens)
-		}
-		att.Failed = fmt.Sprintf("empty summary (finish_reason %s, %s completion tokens, %d characters of reasoning)",
-			reason, tokens, len(res.Reasoning))
-		record(att)
-		return "", 0, errors.New(att.Failed)
+		return text, compact.SummarySize(reported, reasoned, text), nil
 	}
-	record(att)
-	reported, reasoned := 0, len(res.Reasoning)
-	if res.Usage != nil {
-		reported = res.Usage.CompletionTokens
-	}
-	return text, compact.SummarySize(reported, reasoned, text), nil
 }
 
 // commitRound commits one replay round and decides whether another one follows.
@@ -920,13 +1167,15 @@ func (s *Session) commitCompaction(ctx context.Context, cfg Config, p compact.Pa
 	s.mu.Lock()
 	s.ctxUsed, s.ctxKnown = 0, false
 	s.mu.Unlock()
-	_, sizes, _, err := s.build()
+	built, sizes, _, err := s.build()
 	if err != nil {
 		// The summary is committed either way; "after" is a number the report would like, not a
 		// decision, and a dashboard that sees 0 beside a committed compaction reads the log line.
 		s.logf("compaction: post-commit size: %v", err)
 	} else {
-		res.After = sizes.Total()
+		// Priced by the ruler so the unit of this number is named where it is produced: commitRound
+		// compares it against the trigger line, and P2 asks the same question in bytes.
+		res.After = compact.TokenRuler(sizes, built.Entries, s.nctxLocked(), s.Config().Compact).Total()
 	}
 	res.Committed = true
 	res.EntryID = entry.ID
@@ -1038,4 +1287,19 @@ func (s *Session) setGenerating(v bool) {
 	s.mu.Lock()
 	s.generating = v
 	s.mu.Unlock()
+}
+
+// onlySummaries reports whether every entry handed over here is a compaction summary: the shape that makes
+// a compaction pointless, because what it replaces is the last round's output rather than conversation. Used
+// for a log line, not for a rule — see compactOnce.
+func onlySummaries(entries []*ir.Entry) bool {
+	if len(entries) == 0 {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsCompaction() {
+			return false
+		}
+	}
+	return true
 }

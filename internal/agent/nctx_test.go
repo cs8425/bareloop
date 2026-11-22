@@ -81,3 +81,25 @@ func TestIsContextOverflowRecognisesTheRealAnswers(t *testing.T) {
 		}
 	}
 }
+
+// TestSizeRefusalReadsTheNumbersTheServerGives pins the parser to the answer captured off the real
+// development server (2026-11-22, llama.cpp on :8080, a 24,576-token window), prose and JSON both —
+// because the cut in summarize is arithmetic on these two numbers, and a silent parse failure would
+// quietly degrade it to shaving one entry at a time.
+func TestSizeRefusalReadsTheNumbersTheServerGives(t *testing.T) {
+	real400 := `llm: 400 Bad Request: {"error":{"code":400,"message":"request (60016 tokens) exceeds the available context size (24576 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":60016,"n_ctx":24576}}`
+	if p, w := sizeRefusal(real400); p != 60016 || w != 24576 {
+		t.Errorf("sizeRefusal of the refusal this server actually sends = %d, %d; want 60016, 24576", p, w)
+	}
+	if !isContextOverflow(real400) {
+		t.Errorf("isContextOverflow does not recognise the refusal this server actually sends, so the rescue never runs")
+	}
+	// A refusal with no numbers is still a measurement: it says cut, and the caller must not read a zero as
+	// "nothing to cut".
+	if p, w := sizeRefusal("llm: 400 Bad Request: context_length_exceeded"); p != 0 || w != 0 {
+		t.Errorf("a numberless refusal parsed as %d, %d; want 0, 0", p, w)
+	}
+	if p, w := sizeRefusal(""); p != 0 || w != 0 {
+		t.Errorf("empty text parsed as %d, %d; want 0, 0", p, w)
+	}
+}

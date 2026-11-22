@@ -860,8 +860,8 @@ func TestRngIgnoresAKnobThatBelongsToAnotherType(t *testing.T) {
 // TestRngDoesNotFavorTheLowEndOfItsOwnRange measures the sampler instead of trusting it. This tool
 // exists because a model's own randomness is biased, so bias bought back at the last step would be the
 // punchline: 62 characters do not divide 256, and reading a byte modulo 62 would hand the first eight of
-// them five values to the last fifty-four's four — a quarter more often, which is well outside the 8%
-// allowed here.
+// them five values to the last fifty-four's four — a quarter more often. The instrument for that is
+// chi-square, not the spread of the buckets (see the bound below: the extremes are order statistics).
 func TestRngDoesNotFavorTheLowEndOfItsOwnRange(t *testing.T) {
 	const draws = 120000
 	counts := make([]int, len(rngAlphabet))
@@ -874,7 +874,10 @@ func TestRngDoesNotFavorTheLowEndOfItsOwnRange(t *testing.T) {
 	}
 	want := float64(draws) / float64(len(rngAlphabet))
 	low, high := want, want
+	var chi2 float64
 	for _, c := range counts {
+		d := float64(c) - want
+		chi2 += d * d / want
 		if float64(c) < low {
 			low = float64(c)
 		}
@@ -882,9 +885,14 @@ func TestRngDoesNotFavorTheLowEndOfItsOwnRange(t *testing.T) {
 			high = float64(c)
 		}
 	}
-	if high/want > 1.08 || low/want < 0.92 {
-		t.Fatalf("drawing %d times from %d buckets spread from %.1f%% to %.1f%% of the expected %d",
-			draws, len(rngAlphabet), 100*low/want, 100*high/want, int(want))
+	// Why the bound is on chi-square and not on the widest bucket: with 62 buckets the min and the max are
+	// order statistics, and 8% of the mean is only 3.6 standard deviations, so the widest bucket walks past
+	// it about once in 40 honest runs — which is how this test first failed, on a sampler that was fine.
+	// Measured over 4000 simulated honest runs of this exact size, chi-square lands between 29 and 107; the
+	// modulo bias this test exists to catch lands between 631 and 1066. 200 sits in the gap.
+	if chi2 > 200 {
+		t.Fatalf("drawing %d times from %d buckets gave chi-square %.0f against 61 degrees of freedom (an honest sampler sits near 60, and never near this), buckets spreading %.1f%% to %.1f%% of the expected %d",
+			draws, len(rngAlphabet), chi2, 100*low/want, 100*high/want, int(want))
 	}
 }
 

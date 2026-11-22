@@ -145,8 +145,24 @@ type Session struct {
 	// pre-send byte check (guardBody) adds this to get a figure for the request as it would go out.
 	bodyCfg     int
 	bodyRefused int
-	bodyEnv     int
-	updated_at  time.Time
+	// askRefused is the lightest summary ask this server has refused, weighed on the ruler that planned it,
+	// and askRefusedNCTX is the window that refusal was measured against. It is the token mirror of
+	// bodyRefused: a refusal is a measurement, and asking the same size again re-uploads a fact we already
+	// own (the same discipline nctx.go applies when the server reports a smaller window than the config
+	// claims). A window change invalidates it, because the wall moved. 0 = nothing measured yet.
+	askRefused     int
+	askRefusedNCTX int
+	// llmErrorEntry is the id of the newest assistant entry that records a refusal or a broken stream
+	// instead of an answer (Label "llm error"), and "" when the newest assistant on the spine answered.
+	// Both walks that date the spine do it from an assistant entry — the pricing term of usageNow and the
+	// owed-a-send count — and an error reply is not an answer: the request it describes never reached the
+	// model, so everything from that question onward is still owed a send and still unpriced. Without this,
+	// a refusal dated the spine, the owed tail collapsed to zero, and the rescue round compacted the
+	// unanswered question away (normal/64k/cjk, 2026-11-22: a 400'd 66,110-token request, then a commit that
+	// kept nothing). It is also the reason replay's `before` equalled the previous round's contextUsed.
+	llmErrorEntry string
+	bodyEnv       int
+	updated_at    time.Time
 
 	// compaction lock (§1.4): taken before the first await, covers summary + gate wait.
 	compMu     sync.Mutex
@@ -864,28 +880,128 @@ func (s *Session) endsWithUserMsg() bool {
 	return last != nil && last.Kind == ir.KindUser
 }
 
-// usageNow is the session's answer to "what did the last completed turn cost", from
-// the cache when it holds, and from the path when it does not. ctxKnown's own number
-// (the run's last response) wins; the fallback walks the spine back to the first
-// assistant with a count — stopping at the active compaction entry, because usage
-// from before it prices a payload that no longer exists (spec 1.5), and the honest
-// answer for the turn after a commit is then "unknown, and a dashed-down bar".
+// usageNow is the session's answer to "what will the next payload cost": the reported usage of the
+// last completed turn **plus a token count of everything appended since** (spec, docs/design.md:254),
+// from the cache when it holds and from the path when it does not. ctxKnown's own number (the run's
+// last response) wins; the fallback walks the spine back to the first assistant with a count —
+// stopping at the active compaction entry, because usage from before it prices a payload that no
+// longer exists (spec 1.5), and the honest answer for the turn after a commit is then "unknown, and a
+// dashed-down bar".
+//
+// The added term is not decoration: the cached number is the price of a payload that has already
+// been sent, while everything the turn collected since — a pasted message, the tool results after
+// the last reply — is in the request about to go out and in nobody's usage number. Without it a
+// guard comparing 15,697 against a 29,560-token request found nothing wrong (2026-11-22, 24k).
 func (s *Session) usageNow() (int, bool) {
 	s.mu.Lock()
 	if s.ctxKnown {
-		used, known := s.ctxUsed, true
+		used := s.ctxUsed + s.appendedSinceLocked()
 		s.mu.Unlock()
-		return used, known
+		return used, true
 	}
 	if s.usageCache == nil {
 		s.usageCache = s.scanUsageLocked()
 	}
 	u := s.usageCache
+	since := 0
+	if u != nil && u.HasPrompt {
+		since = s.appendedSinceLocked()
+	}
 	s.mu.Unlock()
 	if u != nil && u.HasPrompt {
-		return u.ContextUsed(), true
+		return u.ContextUsed() + since, true
 	}
 	return 0, false
+}
+
+// appendedSinceWalk bounds the walk. A run of this many unpriced entries is already far past any
+// trigger line, and finishing the count is worth less than answering now.
+const appendedSinceWalk = 64
+
+// unsentTailCountLocked counts the entries this session still owes a send: everything above the newest
+// assistant entry on the spine. It is the walk appendedSinceLocked already does, but the answer is a number
+// of entries rather than a number of tokens, because a pre-send compaction needs to know how many entries
+// have to survive verbatim (runCompact feeds it to §2 ④).
+//
+// Returns 0 when there is nothing above an assistant entry, and 0 when a compaction entry is in the way —
+// the same reason appendedSinceLocked gives up there: what sits below it is no longer a payload anyone is
+// owed. Caller holds s.mu.
+func (s *Session) unsentTailCountLocked() int {
+	n := 0
+	for id := s.tr.Tip; id != ""; {
+		m := s.tr.Entries[id]
+		if m == nil {
+			return 0
+		}
+		if m.Kind == ir.KindAssistant && id != s.llmErrorEntry {
+			break // dated by a reply the model actually gave; an error reply promised an answer and got none
+		}
+		if m.IsCompaction() {
+			return 0
+		}
+		n++
+		if n >= appendedSinceWalk {
+			break
+		}
+		id = m.ParentID
+	}
+	return n
+}
+
+// unsentTailCount is unsentTailCountLocked with the lock taken.
+func (s *Session) unsentTailCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unsentTailCountLocked()
+}
+
+// appendedSinceLocked prices the appended-since term of usageNow. A completed turn ends at its
+// assistant entry, so everything above the newest assistant entry on the spine is what the last
+// reported usage did not price. Estimates only: asm.Estimate is bytes/4, which is optimistic for
+// dense text (measured 2.5–3.2 bytes/token in the 2026-11-22 runs) but it is optimistic about the
+// entries nobody has counted rather than about the whole path, and it never reads lower than the
+// stale number did. The measured version of this is the prefix-checkpoint work (backlog #6).
+//
+// Returns 0 — today's behaviour, no guess — when there is nothing above an assistant entry to price,
+// when a compaction entry is in the way (usage from before it prices a payload that no longer
+// exists, spec 1.5), when the walk cannot find an assistant to date from, or when the log read
+// fails. Caller holds s.mu; the read follows scanUsageLocked, which does the same under the same lock.
+func (s *Session) appendedSinceLocked() int {
+	var ids []string
+	for id := s.tr.Tip; id != ""; {
+		m := s.tr.Entries[id]
+		if m == nil {
+			return 0
+		}
+		if m.Kind == ir.KindAssistant && id != s.llmErrorEntry {
+			break // dated: everything above this entry is what the last usage did not price
+		}
+		if m.IsCompaction() {
+			return 0
+		}
+		ids = append(ids, id)
+		if len(ids) >= appendedSinceWalk {
+			break
+		}
+		id = m.ParentID
+	}
+	if len(ids) == 0 {
+		return 0
+	}
+	// The tree carries shape, not necessarily text: the bytes live with the content.
+	found, err := s.log.Contents(ids, false)
+	if err != nil {
+		s.logf("append-since scan: %v", err)
+		return 0
+	}
+	n := 0
+	for _, id := range ids {
+		// Nothing content-shaped is allowed in the resident spine (ir.Meta carries no size), so
+		// an entry the log cannot hand back is one we cannot price: it adds nothing rather than a
+		// guess, and the rest of the walk still counts (Estimate answers 0 for nil).
+		n += asm.Estimate(found[id], 0)
+	}
+	return n
 }
 
 // usageScanWalk is how far back the fallback reads content: assistant rows are the
@@ -1665,7 +1781,7 @@ func (s *Session) Inspect() *Inspection {
 	// The plan is computed from the very slice the assembler produced (§4). Select does not know
 	// which trigger would run it, so this is also the cut an automatic compaction makes: what it
 	// does not show is whether the trigger fires at all.
-	plan, ok := compact.Select(built.Entries, sizes, ins.NCTX, cfg.Compact)
+	plan, ok := compact.Select(built.Entries, compact.TokenRuler(sizes, built.Entries, ins.NCTX, cfg.Compact), cfg.Compact)
 	if plan != nil {
 		ins.Plan = plan
 		if ok {

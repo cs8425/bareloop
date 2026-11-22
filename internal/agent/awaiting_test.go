@@ -785,7 +785,8 @@ func TestAnInterruptIsRefusedWhileASummaryIsRunning(t *testing.T) {
 // TestASummaryStoppedOnTheWayToTheCommitWritesNothing covers the one promise every summary makes - one entry
 // at the end, or nothing at all - in the moment that used to slip through it: the stop landed after the last
 // token arrived, while the text was already in hand. It is worth naming because of the pre-send guard, whose
-// forced compaction now runs on the run's own context (guardFit) and can therefore be stopped at all: a
+// forced compaction now runs on the run's own context (guardBody and the overflow rescue — guardFit, the
+// estimate-based one, is gone) and can therefore be stopped at all: a
 // boundary arriving in a path the person just stopped was the bug, and this is the line that refuses it.
 func TestASummaryStoppedOnTheWayToTheCommitWritesNothing(t *testing.T) {
 	s, _ := awaitingFixture(t, Config{ID: "commit-after-stop"})
