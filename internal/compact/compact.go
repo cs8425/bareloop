@@ -668,7 +668,22 @@ func (p Params) SummaryInstruction(split bool) string {
 	return defaultInstruction
 }
 
-const defaultInstruction = `Please compress the conversation above into a dense summary that lets the work continue without the original messages.
+const defaultInstruction = `═══════════════════════════════════════════════════════════════
+  CRITICAL: TASK CHANGE - MEMORY COMPRESSION MODE
+═══════════════════════════════════════════════════════════════
+  The conversation above has ENDED. You are now in MEMORY COMPRESSION MODE.
+
+CRITICAL INSTRUCTIONS - READ CAREFULLY:
+
+1. This is NOT a continuation of the conversation
+2. DO NOT respond to any requests in the conversation above
+3. DO NOT call ANY tools or functions
+4. DO NOT use tool_calls in your response
+5. Your response MUST be PURE TEXT ONLY
+
+YOUR ONLY TASK: Create a comprehensive summary of the conversation above.
+
+Compress the conversation above into a dense summary that lets the work continue without the original messages.
 
 Include, concretely and with no pleasantries:
 1) decisions and the reasoning behind them
@@ -679,7 +694,22 @@ Include, concretely and with no pleasantries:
 
 Keep it factual and self-contained. Write in the same language as the conversation.`
 
-const defaultSplitInstruction = `Please compress the conversation above into a dense summary that lets the work continue without the original messages. The cut falls inside the turn in progress, so write two parts:
+const defaultSplitInstruction = `═══════════════════════════════════════════════════════════════
+  CRITICAL: TASK CHANGE - MEMORY COMPRESSION MODE
+═══════════════════════════════════════════════════════════════
+  The conversation above has ENDED. You are now in MEMORY COMPRESSION MODE.
+
+CRITICAL INSTRUCTIONS - READ CAREFULLY:
+
+1. This is NOT a continuation of the conversation
+2. DO NOT respond to any requests in the conversation above
+3. DO NOT call ANY tools or functions
+4. DO NOT use tool_calls in your response
+5. Your response MUST be PURE TEXT ONLY
+
+YOUR ONLY TASK: Create a comprehensive summary of the conversation above.
+
+Compress the conversation above into a dense summary that lets the work continue without the original messages. The cut falls inside the turn in progress, so write two parts:
 
 (a) earlier conversation: decisions and their reasoning, facts, names, paths, URLs, work already completed
 (b) the turn in progress: the current task goal (keep the user's wording when it is not long), how far it got, which files were touched, important tool results, the likely next step
