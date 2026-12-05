@@ -47,7 +47,10 @@ func TestTheSummaryIsShownTheWholeRound(t *testing.T) {
 			t.Fatalf("scope %q sent an empty request", scope)
 		}
 		last := req.Messages[len(req.Messages)-1]
-		if !strings.Contains(msgText(last), "Please compress") {
+		// Compared with the instruction these params carry, not with a phrase from the shipped wording: the
+		// wording belongs to the operator (rewriting it on 2026-11-25 broke this line over "Please compress"),
+		// while the promise under test is the shape — the round appends its instruction as a final message.
+		if instr := p.SummaryInstruction(plan.Split); !strings.Contains(msgText(last), instr) {
 			t.Fatalf("scope %q does not end with the instruction the round adds:%s", scope, dumpForTest(req.Messages))
 		}
 		if isOneOf(cur, last) {

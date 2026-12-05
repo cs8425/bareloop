@@ -65,9 +65,13 @@ func TestPrefixStableRequestIsTheSentPayloadPlusTheInstruction(t *testing.T) {
 			t.Fatalf("message %d is not the payload's own: %s", i, dump(call.Messages))
 		}
 	}
+	// Not a word from the shipped wording: the wording belongs to the operator, and rewriting the compact
+	// instruction on 2026-11-25 broke this line over "compress" while the shape it exists to protect was
+	// untouched. The promise is that the instruction these params carry arrives as one more user message.
 	last := call.Messages[len(call.Messages)-1]
-	if last.Role != "user" || !strings.Contains(textOf(last), "compress") {
-		t.Fatalf("the instruction must be appended as a user message, got %s %q", last.Role, textOf(last))
+	if want := p.SummaryInstruction(false); last.Role != "user" || !strings.Contains(textOf(last), want) {
+		t.Fatalf("the instruction must be appended as a user message containing %q, got %s %q",
+			clip(want, 80), last.Role, clip(textOf(last), 120))
 	}
 	if !reflect.DeepEqual(call.Tools, tools) {
 		t.Fatalf("tools = %s, want the loop's own %s: the template renders them before the first message, so a missing array forks at token 0",
