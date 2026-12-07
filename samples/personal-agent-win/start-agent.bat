@@ -9,10 +9,10 @@ rem Kept runnable on LF or CRLF line endings alike: ASCII only, no labels, no go
 rem no parenthesized blocks, no chained - every line here stands alone.
 setlocal
 cd /d "%~dp0"
-if exist "bin\bareloopd.exe" set "HAVE=1"
-if not defined HAVE echo bin\bareloopd.exe is missing. Build it into this folder first, from the repo root:
-if not defined HAVE echo     go build -o samples\personal-agent-win\bin\bareloopd.exe .\cmd\bareloopd
-if not defined HAVE echo bin\ also wants chrome-mcp.exe and mcp-vroot.exe - see the mcp block in config.json
+if exist "bin\bareloopd-windows-amd64.exe" set "HAVE=1"
+if not defined HAVE echo bin\bareloopd-windows-amd64.exe is missing. Download the three executables into bin\
+if not defined HAVE echo     or build it from the repo root: go build -o samples\personal-agent-win\bin\bareloopd-windows-amd64.exe .\cmd\bareloopd
+if not defined HAVE echo bin\ also wants chrome-mcp-windows-amd64.exe and mcp-vroot-windows-amd64.exe - README step 1 links the three release pages
 if not defined HAVE pause
 if not defined HAVE exit /b 1
 rem The agent's file tools are jailed to workspace, so it cannot learn where that folder
@@ -20,5 +20,5 @@ rem lives on this machine. Write the path down for it: the systemPrompt tells it
 rem /HERE.txt and build file:/// URLs from it. This is what keeps the folder copyable.
 rem Note the full path - %~dp0 alone is the bat's folder, one level above the workspace.
 >"%~dp0workspace\HERE.txt" echo %~dp0workspace
-bin\bareloopd.exe -config config.json
+bin\bareloopd-windows-amd64.exe -config config.json
 pause

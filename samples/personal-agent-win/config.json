@@ -48,7 +48,7 @@
 			{
 				"name": "chrome-cdp-go",
 				"type": "stdio",
-				"command": "./bin/chrome-mcp.exe",
+				"command": "./bin/chrome-mcp-windows-amd64.exe",
 				"args": [
 					"-stdio",
 					"-root",
@@ -69,7 +69,7 @@
 			{
 				"name": "fs",
 				"type": "stdio",
-				"command": "./bin/mcp-vroot.exe",
+				"command": "./bin/mcp-vroot-windows-amd64.exe",
 				"args": [
 					"-c",
 					"vroot.json",

@@ -25,22 +25,35 @@ personal-agent-win/
 
 ## 1 — Copy the folder, drop in the executables
 
-Copy this entire folder anywhere. It expects exactly three files in `bin\`:
-`bareloopd.exe`, `chrome-mcp.exe`, `mcp-vroot.exe`. From this repo's root — with the
-two MCP repos cloned one level up as siblings:
+Copy this entire folder anywhere. It expects exactly three files in `bin\`, and all three are
+**pre-built downloads** — take the **latest** release of each; GitHub Actions publishes a Windows
+amd64 executable for all three repos, so nothing on this machine has to compile.
+
+| put in `bin\` | download from |
+|---|---|
+| `bareloopd-windows-amd64.exe` | [cs8425/bareloop/releases](https://github.com/cs8425/bareloop/releases) |
+| `chrome-mcp-windows-amd64.exe` | [cs8425/chrome-mcp-go/releases](https://github.com/cs8425/chrome-mcp-go/releases) |
+| `mcp-vroot-windows-amd64.exe` | [cs8425/mcp-vroot/releases](https://github.com/cs8425/mcp-vroot/releases) |
+
+The three projects release independently of each other, and this sample pins **no version** — only
+file names, because that is all `config.json` and the bats match. Each release also carries a
+`SHA256SUMS.txt` if you want to check what landed. And a fresh folder is not silent about a
+missing piece: `start-agent.bat` names all three and pauses.
+
+Building from source works exactly as well, as long as the output keeps those three names. From
+this repo's root, with the two MCP repos cloned one level up as siblings:
 
 ```bat
-go build -o samples\personal-agent-win\bin\bareloopd.exe .\cmd\bareloopd
+go build -o samples\personal-agent-win\bin\bareloopd-windows-amd64.exe .\cmd\bareloopd
 git clone https://github.com/cs8425/chrome-mcp-go ..\chrome-mcp-go
-go build -C ..\chrome-mcp-go -o ..\bareloop\samples\personal-agent-win\bin\chrome-mcp.exe .
+go build -C ..\chrome-mcp-go -o ..\bareloop\samples\personal-agent-win\bin\chrome-mcp-windows-amd64.exe .
 git clone https://github.com/cs8425/mcp-vroot ..\mcp-vroot
-go build -C ..\mcp-vroot -o ..\bareloop\samples\personal-agent-win\bin\mcp-vroot.exe .
+go build -C ..\mcp-vroot -o ..\bareloop\samples\personal-agent-win\bin\mcp-vroot-windows-amd64.exe .
 ```
 
-Neither MCP repo ships pre-built release binaries yet — GitHub Actions is planned —
-so until artifacts exist, building from source is the only path. When releases land,
-"how they get there" becomes a download like any other: a CI artifact, a different
-machine, a zip. `bin\` only knows three file names.
+`bin\` is gitignored: the folder is the unit you carry, and the executables are the part you
+fetch. And nothing needs renaming on either path — the release asset names and the build outputs
+above are the same three names, which is all `config.json` and the bats match.
 
 Every path in `config.json` and `vroot.json` is relative, and both bats compute their
 own location (`%~dp0`), so the folder works at any path on any drive. The bats are CRLF
@@ -63,6 +76,31 @@ Order is free — the browser MCP attaches lazily, on the first `cdp_*` call. Op
 <http://127.0.0.1:8090> and ask:
 
 > Build a page that … — test it in the browser and screenshot the result.
+
+## 4 — Recommended: a static server of your own for the workspace
+
+The folder runs on `file:///` pages, but for anything beyond a single self-contained HTML file,
+start **your own** static server rooted at `workspace\` — a separate process, not borrowed from
+bareloop. The ports already spoken for are 8090 (the agent's UI), 8080 (the LLM) and 9223 (CDP),
+so pick a free one like 8091:
+
+```bat
+python -m http.server 8091 --directory workspace
+caddy file-server --root workspace --listen :8091
+npx --yes serve workspace --listen 8091
+```
+
+Then the pages are `http://127.0.0.1:8091/index.html` instead of `file:///C:/…`, and four things
+get better: `fetch()`, relative assets, ES modules and XHR all work (a `file://` origin refuses
+them); you can tell the agent to answer with http URLs, which closes the `file://` read door below
+and finally puts the file jail and the browser behind the same fence; you can open the same URL
+yourself and see what the agent saw; and the server is outside the loop — if it dies, the agent is
+untouched.
+
+To make the agent use it, edit one clause of `defaults.systemPrompt` in `config.json`: replace
+*“open pages you write in the browser as `file:///` URLs built from it”* with *“open pages you
+write as `http://127.0.0.1:8091/` URLs”*, and `/HERE.txt` stops being load-bearing (the launcher
+keeps writing it either way).
 
 ## One file, three names
 
@@ -96,7 +134,8 @@ it by path mapping (`-root` / `-browser-root` / `-browser-vroot` in the config):
     `Browser.setDownloadBehavior` pointed anywhere, `IO.read` for anything already
     open. raw_call is the widest door in the box.
 
-  Narrow it in `config.json` at the cost of features:
+  Narrow it in `config.json` at the cost of features (this sample already ships with exactly that
+  line in its `chrome-cdp-go` block):
 
   ```json
   "disabledTools": ["window", "raw_call"]
@@ -104,8 +143,8 @@ it by path mapping (`-root` / `-browser-root` / `-browser-vroot` in the config):
 
   That closes raw CDP (writes, exotic reads) while keeping the guided tools — but the
   `file://` **read** door stays open as long as the agent may navigate at all. Closing
-  that fully means taking `file:///` previews away (serve pages over a local http
-  server instead) — at which point the workspace jail and the browser finally share
-  the same fence line.
+  that fully means taking `file:///` previews away (serve pages over a local http server instead
+  — [step 4](#4--recommended-a-static-server-of-your-own-for-the-workspace) shows how) — at which
+  point the workspace jail and the browser finally share the same fence line.
 - **`profile\` is the agent's memory too**: whatever it gets signed into while you
   watch stays in that folder, in plain files. Delete the folder for a blank identity.
