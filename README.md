@@ -246,7 +246,7 @@ default:
 | `compact.summaryMode` | absent = `prefix-stable` (the summary request is cut from the payload bytes the loop sent, so the provider reads its own cache; a region those bytes cannot carry goes out as one flat transcript, oversized messages clipped and marked) | `"transcript"` asks with no cache affinity — always the flat shape; any other word means `prefix-stable` (the old chain modes `"iterative"` and `"map-reduce"` are gone: replay replaced the chain) |
 | `compact.summaryScope` | absent = `path` — the summary request reaches the end of the round's own path, so the summary is written with the surviving tail in front of the summariser and that tail is then kept verbatim beside it: two accounts of one stretch, on purpose | `"region"` stops the request at the cut (the rule that ran from 2026-11-11 to 2026-11-17, kept spellable because it is cheap to ask for). Either way the key moves only what gets *read*: the boundary, and therefore what a compaction replaces, is untouched |
 | `compact.threshold` `summaryCap` `minSummarizeTokens` | `0`, negative or absent = the default (70 / 70 / 2000) — 0 here would be a budget of nothing, which is not an answer anyone means | `> 0`: percentages of `n_ctx`, and a token count for `minSummarizeTokens`. `summaryCap` is the summary's one number: max_tokens of its request and the limit its answer is graded against (the old `keepTarget` and `summaryMax` keys, folded into one; neither is read anymore) |
-| `compact.minKeptUserTurns` `minKeptMessages` | **`0` is a real answer = no floor**, and an omitted key decodes to that 0 — so the 4 that a *new* session starts with is not reachable by leaving the key out | `> 0` is the floor; a negative clamps to 0, never to the shipped default |
+| `compact.minKeptUserTurns` `minKeptMessages` | **`0` is a real answer = no floor**, an omitted key decodes to that 0, and **both ship at 0** — leaving them out is the same decision as writing them, so a floor is opt-in (`minKeptUserTurns` used to default to 4, which only the configs that wrote the key down ever actually got) | `> 0` is the floor; a negative clamps to 0, never to the shipped default |
 | `compact.keepBudget` | absent = 20 (the tail's share of `n_ctx` — set apart from `summaryCap` so tightening the summary no longer resizes the tail); **an explicit `0` is a real answer = keep nothing but the summary**, the same floor rule as the two above | `> 0`: the percentage of `n_ctx` the kept tail may occupy; a negative clamps to 0. One round is priced in another currency: the round that fires because the endpoint refused a `413` takes that percentage of **what the path actually weighs in bytes**, not of the window, so the rescue lands clear instead of merely fitting ([the body wall](docs/design.md#the-body-wall-413)) |
 | `compact.maxAttempts` | `0` or absent = 3 tries for one summary | `> 0` tries; **a negative keeps trying until the summary fits** |
 | `asm.sendReasoning` | absent = **on** (assistant `reasoning_content` is re-sent) | `false` turns it off |
@@ -613,8 +613,12 @@ handful of tokens.
 A turn is folded away when `contextUsed > n_ctx × threshold%`: everything before the earliest boundary
 that fits `keepBudget%` of the window becomes one summary message. The kept tail is that
 budget or the newest `minKeptMessages` messages, whichever is greater, rounded outward so the cut never
-lands inside a tool span, and `minKeptUserTurns` — how many whole user turns it should prefer to hold —
-is held when a boundary can hold it and given up by moving the cut inside a turn when none can. One round
+lands inside a tool span. `minKeptUserTurns` is the knob that decides *where the search is allowed to cut*:
+above 0 the cut prefers a user-turn boundary and keeps that preference by rounding outward, giving it up
+only by moving inside a turn when no boundary can honour it; at **0 the preference is off entirely** and the
+cut lands wherever the budget and the floors fit — which is what a tool-loop session wants, because on such a
+path the only user entry left is an earlier summary, and insisting on a boundary there re-folds the same text
+every round. One round
 is priced differently, in bytes of the path rather than tokens of the window: the one that fires because
 the endpoint refused a `413` ([the body wall](docs/design.md#the-body-wall-413)). The old
 branch stays in the log, so a compaction can be undone by moving the tip back. Failures fall open - the

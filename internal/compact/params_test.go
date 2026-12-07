@@ -163,9 +163,17 @@ func TestDefaultsMatchTheDocumentedTable(t *testing.T) {
 	if !d.UseInLoop() {
 		t.Fatal("spec §1.1: in-loop compaction is on by default")
 	}
-	if d.ThresholdPct != 70 || d.SummaryCapPct != 70 || d.MinKeptUserTurns != 4 || d.MinSummarizeTokens != 2000 ||
+	if d.ThresholdPct != 70 || d.SummaryCapPct != 70 || d.MinSummarizeTokens != 2000 ||
 		d.MaxAttempts != 3 || d.KeepBudgetPct == nil || *d.KeepBudgetPct != 20 {
 		t.Fatalf("defaults drifted: %+v", d)
+	}
+	// Its own assertion, because the number is a decision rather than a constant: phase 1 exists to serve
+	// minKeptUserTurns, so 0 means "geometry decides the cut". The 4 this used to carry was never exercised
+	// — an omitted key decodes to 0, so the shipped 4 only reached the configs that wrote it down — and on a
+	// tool-loop path a user-boundary preference is the most expensive preference there is, because the only
+	// user entry is an earlier summary. DefaultParams carries the same note beside the value.
+	if d.MinKeptUserTurns != 0 {
+		t.Fatalf("minKeptUserTurns must stay 0 (phase 1 is opt-in), got %d", d.MinKeptUserTurns)
 	}
 	if d.Marker != DefaultMarker || DefaultMarker == "" {
 		t.Fatalf("marker = %q", d.Marker)

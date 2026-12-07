@@ -27,7 +27,7 @@
       "baseUrl": "http://127.0.0.1:8901/v1",
       "apiKey": "${BARELOOP_API_KEY}",
       "model": "${BARELOOP_MODEL}",
-      "nCtx": 4096,
+      "nCtx": 262144,
       "pricing": { "input": 0.15, "cachedInput": 0.0375, "output": 1.2 }
     },
 
@@ -52,7 +52,7 @@
       "threshold": 70,
       "summaryCap": 70,
       "keepBudget": 20,
-      "minKeptUserTurns": 4,
+      "minKeptUserTurns": 0,
       "minKeptMessages": 0,
       "minSummarizeTokens": 2000,
       "maxAttempts": 3,

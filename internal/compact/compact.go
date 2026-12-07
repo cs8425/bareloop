@@ -153,13 +153,19 @@ func intp(v int) *int { return &v }
 // Normalise(), a fresh Params{} and a config that never mentioned either key all agree.
 func DefaultParams() Params {
 	return Params{
-		Mode:               "threshold-target",
-		SummaryMode:        ModePrefixStable,
-		SummaryScope:       ScopePath,
-		ThresholdPct:       70,
-		SummaryCapPct:      70,
-		KeepBudgetPct:      intp(defaultKeepBudgetPct),
-		MinKeptUserTurns:   4,
+		Mode:          "threshold-target",
+		SummaryMode:   ModePrefixStable,
+		SummaryScope:  ScopePath,
+		ThresholdPct:  70,
+		SummaryCapPct: 70,
+		KeepBudgetPct: intp(defaultKeepBudgetPct),
+		// MinKeptUserTurns ships at 0 and that is a decision, not an oversight. Phase 1 exists to serve this
+		// knob, so 0 means "geometry decides the cut" — which is what sessions actually ran anyway, because an
+		// omitted key decodes to 0 (README's config table): the 4 was only reachable by writing it down, and
+		// almost nobody did. It is also the preference that costs the most exactly where compaction matters
+		// most: on a tool-loop path the only user entry is an earlier summary, so insisting on a user boundary
+		// pins the cut there and the path never shrinks. Opt-in is the honest default.
+		MinKeptUserTurns:   0,
 		MinKeptMessages:    0,
 		MinSummarizeTokens: 2000,
 		MaxAttempts:        3,
